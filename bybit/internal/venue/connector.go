@@ -394,7 +394,8 @@ func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Q
 func (c *Connector) changed(q connector.Quote) connector.Quote {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old, ok := c.quotes[q.Symbol]; ok && old.Bid.Equal(q.Bid) && old.Ask.Equal(q.Ask) {
+	// The earlier time, in case our idea of Bybit's clock was ahead then.
+	if old, ok := c.quotes[q.Symbol]; ok && old.Bid.Equal(q.Bid) && old.Ask.Equal(q.Ask) && old.Time.Before(q.Time) {
 		q.Time = old.Time
 	}
 	c.quotes[q.Symbol] = q

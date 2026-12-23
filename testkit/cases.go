@@ -200,9 +200,19 @@ func (r *Rig) quoteTime(ctx context.Context, first connector.Quote) error {
 	}
 	bid, ask, tick := r.prices()
 	r.Broker.SetPrice(r.Symbol, add(bid, tick), add(ask, tick))
-	moved, err := read()
-	if err != nil {
-		return err
+	var moved connector.Quote
+	for range 20 { // one that is sent its prices may need a moment
+		if moved, err = read(); err != nil {
+			return err
+		}
+		if moved.Bid.Equal(add(bid, tick)) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	if !moved.Time.After(first.Time) || !moved.Bid.Equal(add(bid, tick)) {
 		return fmt.Errorf("Quotes: %+v after the price changed, it was %+v", moved, first)

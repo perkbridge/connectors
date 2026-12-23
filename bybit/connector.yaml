@@ -7,6 +7,7 @@ account_kind: margin
 # Bybit allows 120 requests per second and address, and 10 orders per second and account.
 rate_limit_per_second: 20
 optional: [] # the methods left out: none
+market_hours: always_open
 venue:
   position_model: netting
   position_id: synthetic
