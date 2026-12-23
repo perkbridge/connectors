@@ -1418,8 +1418,12 @@ func caseDeals(ctx context.Context, r *Rig) error {
 			return fmt.Errorf("a later poll: %w", err)
 		}
 	}
-	// a history of days comes back whole
+	// a history of days comes back whole, in a new session: what a connector
+	// remembers of the old one has other times now
 	r.Broker.Age(20 * 24 * time.Hour)
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
 	if err := r.trade(1); err != nil {
 		return err
 	}
