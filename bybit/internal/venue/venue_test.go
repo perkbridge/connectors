@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -466,6 +467,135 @@ func TestHistoryInTime(t *testing.T) {
 	}
 }
 
+func dealsSince(t *testing.T, r *testkit.Rig, age time.Duration) int {
+	t.Helper()
+	p, err := r.Connector.Deals(t.Context(), time.Now().Add(-age), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(p.Deals)
+}
+
+// Our clock was ahead for a moment: later trades are seen all the same.
+func TestClockAhead(t *testing.T) {
+	for _, step := range []time.Duration{20 * time.Minute, 5 * time.Hour} {
+		for _, first := range []bool{false, true} {
+			r, f := build(t)
+			connect(t, r, live)
+			hold(t, f.b, "BTCUSDT", connector.Buy)
+			if !first && dealsSince(t, r, time.Hour) != 1 {
+				t.Fatal("no deal")
+			}
+			api := r.Connector.(*Connector).api
+			api.mu.Lock()
+			api.offset += step
+			api.mu.Unlock()
+			if n := dealsSince(t, r, time.Hour); n != 1 {
+				t.Errorf("%s, first %t: %d deals of 1", step, first, n)
+			}
+			hold(t, f.b, "BTCUSDT", connector.Buy)
+			if n := dealsSince(t, r, time.Hour); n != 2 {
+				t.Errorf("%s, first %t: %d deals of 2", step, first, n)
+			}
+		}
+	}
+}
+
+// Bybit can write a trade into the log late: some minutes are read again every
+// time, a day now and then.
+func TestLateLine(t *testing.T) {
+	for late, soon := range map[time.Duration]bool{10 * time.Minute: true, 5 * time.Hour: false} {
+		r, f := build(t)
+		connect(t, r, live)
+		dealsSince(t, r, 48*time.Hour)
+		hold(t, f.b, "BTCUSDT", connector.Buy)
+		f.b.Age(late)
+		for range 300 { // more than a step
+			hold(t, f.b, "ETHUSDT", connector.Buy)
+			hold(t, f.b, "ETHUSDT", connector.Sell)
+		}
+		if !soon {
+			f.b.Age(2 * time.Hour)
+		}
+		if n := dealsSince(t, r, 48*time.Hour); (n == 601) != soon {
+			t.Errorf("%s late: %d deals", late, n)
+		}
+		l := r.Connector.(*Connector).api.log
+		l.checked = l.checked.Add(-time.Hour)
+		n, asked := 0, 0
+		for ; n != 601 && asked < 6; asked++ {
+			n = dealsSince(t, r, 48*time.Hour)
+		}
+		if n != 601 {
+			t.Errorf("%s late, after a while: %d deals", late, n)
+		}
+		for range 6 {
+			n = dealsSince(t, r, 48*time.Hour)
+		}
+		if n != 601 || !l.again.IsZero() {
+			t.Errorf("%s late, at the end: %d deals, still at %s", late, n, l.again)
+		}
+	}
+}
+
+// What is remembered is right for every window, in any order.
+func TestWindows(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	for range 30 {
+		for range 5 {
+			hold(t, f.b, "BTCUSDT", connector.Buy)
+		}
+		f.b.Age(5 * 24 * time.Hour)
+	}
+	for _, days := range []int{3, 150, 5, 69, 71, 90, 2, 149, 30, 200} {
+		since := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
+		want := 0
+		for _, x := range f.b.Fills() {
+			if x.Time.UnixMilli() >= since.UnixMilli() {
+				want++
+			}
+		}
+		if p, err := r.Connector.Deals(t.Context(), since, ""); err != nil || len(p.Deals) != want {
+			t.Errorf("%d days: %d deals of %d, %v", days, len(p.Deals), want, err)
+		}
+	}
+}
+
+// Many readers whose time is over early: nothing is lost or doubled.
+func TestReadersTogether(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	for i := range 300 {
+		hold(t, f.b, "ETHUSDT", []connector.Side{connector.Buy, connector.Sell}[i%2])
+		if i%50 == 0 {
+			f.b.Age(10 * time.Minute)
+		}
+	}
+	f.slow = time.Millisecond
+	var all sync.WaitGroup
+	for g := range 8 {
+		all.Go(func() {
+			for i := range 20 {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(1+(g*7+i*3)%25)*time.Millisecond)
+				p, err := r.Connector.Deals(ctx, time.Now().Add(-time.Duration(1+i)*24*time.Hour), "")
+				if err == nil && len(p.Deals) < 300 {
+					t.Errorf("%d deals", len(p.Deals))
+				}
+				cancel()
+			}
+		})
+	}
+	for range 20 {
+		hold(t, f.b, "BTCUSDT", connector.Buy)
+		time.Sleep(3 * time.Millisecond)
+	}
+	all.Wait()
+	if n := dealsSince(t, r, 48*time.Hour); n != 320 {
+		t.Errorf("%d deals of 320", n)
+	}
+}
+
 // An account without an answer about its USDT has no balance of zero.
 func TestNoBalance(t *testing.T) {
 	r, _ := build(t)
@@ -496,7 +626,7 @@ func TestStatusOfErrors(t *testing.T) {
 	for _, c := range []struct {
 		code int
 		want string
-	}{{10006, "rejected"}, {10000, "uncertain"}, {10016, "uncertain"}, {110079, "uncertain"}, {110072, "uncertain"}, {10014, "uncertain"}, {170146, "uncertain"}, {4242, "uncertain"},
+	}{{10006, "rejected"}, {10000, "uncertain"}, {10016, "uncertain"}, {110079, "uncertain"}, {110072, "uncertain"}, {110030, "uncertain"}, {10014, "uncertain"}, {170146, "uncertain"}, {4242, "uncertain"},
 		{110007, "rejected"}, {110001, "rejected"}, {10001, "rejected"}, {10005, "rejected"}, {110094, "rejected"}} {
 		r, _ := build(t)
 		connect(t, r, live)
@@ -597,8 +727,14 @@ func TestSymbols(t *testing.T) {
 	for _, s := range list {
 		names = append(names, s.Name)
 	}
-	if err != nil || !slices.Equal(names, []string{"BTCUSDT", "ETHUSDT"}) || list[0].Digits != 1 {
+	if err != nil || !slices.Equal(names, []string{"BTCUSDT", "ETHUSDT", "BTCUSDT-25JUN27", "NEWUSDT"}) || list[0].Digits != 1 {
 		t.Errorf("%v, %+v, %v", names, list, err)
+	}
+	// What is not traded here can be closed: a user may hold it.
+	for n, want := range []connector.TradeDirections{connector.Both, connector.Both, connector.CloseOnly, connector.CloseOnly} {
+		if list[n].TradeDirections != want {
+			t.Errorf("%s: %s, want %s", list[n].Name, list[n].TradeDirections, want)
+		}
 	}
 	q, err := r.Connector.Quotes(t.Context(), []string{"NOSUCH", "ETHUSDT"})
 	if err != nil || len(q) != 1 || q[0].Symbol != "ETHUSDT" {

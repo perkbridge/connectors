@@ -21,6 +21,11 @@ const (
 	// late is how far back every refresh reads again: Bybit may write a line
 	// some time after the trade.
 	late = 30 * time.Minute
+	// later is for a line that shows even after that, as Bybit warns for hours of
+	// extreme volatility: this much is read again every lookBack, a step with each
+	// refresh.
+	later    = 24 * time.Hour
+	lookBack = 10 * time.Minute
 	// memory is how much of the log stays here when nobody asks for more.
 	memory = 70 * 24 * time.Hour
 	// step is how many pages one step reads: few, so that a slow connection too
@@ -56,6 +61,9 @@ type ledger struct {
 	busy     chan struct{} // holds one token
 	from, to time.Time
 	lines    []entry
+	// again is where reading the last day again has come, going back; zero when
+	// it is done. checked is when it last began.
+	again, checked time.Time
 }
 
 func newLedger() *ledger {
@@ -75,25 +83,35 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 	defer func() { l.busy <- struct{}{} }()
 	since = time.UnixMilli(since.UnixMilli())
 	now := time.UnixMilli(api.now().UnixMilli())
-	if now.Sub(l.to) > time.Hour { // the first read, or like one: go back step by step
-		l.lines = nil
-		l.from, l.to = now, now.Add(-time.Millisecond) // empty, up to now
+	// The first read, or like one: go back step by step. Also when the clock was
+	// ahead and is right now.
+	if now.Sub(l.to) > time.Hour || l.to.After(now.Add(time.Second)) || l.from.After(now) {
+		l.from, l.to, l.lines = now.Add(-time.Second), time.Time{}, nil
+		l.again, l.checked = time.Time{}, now
 	}
-	if now.Sub(l.to) > fresh {
+	if fresh == 0 || now.Sub(l.to) > fresh {
 		start := l.to.Add(-late)
 		if start.Before(l.from) {
 			start = l.from
 		}
 		var news []entry
-		for end := now; !end.Before(start); {
+		// A second more, because our idea of Bybit's clock is not exact.
+		for end := now.Add(time.Second); !end.Before(start); {
 			some, first, err := newest(ctx, api, start, end)
 			if err != nil {
 				return nil, err
 			}
 			news, end = append(some, news...), first.Add(-time.Millisecond)
 		}
+		// An answer can have shown that our clock was ahead.
+		if right := time.UnixMilli(api.now().UnixMilli()); right.Before(now) {
+			now = right
+		}
 		i := l.index(start)
 		l.lines, l.to = merge(l.lines[:i:i], l.lines[i:], news), now
+		if err := l.readAgain(ctx, api, now); err != nil {
+			return nil, err
+		}
 	}
 	for l.from.After(since) {
 		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond))
@@ -106,6 +124,34 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 		l.lines, l.from = slices.Clone(l.lines[l.index(old):]), old
 	}
 	return l.lines[l.index(since):], nil
+}
+
+// readAgain reads a step of the last day once more.
+func (l *ledger) readAgain(ctx context.Context, api *client, now time.Time) error {
+	if l.again.IsZero() {
+		if now.Sub(l.checked) < lookBack {
+			return nil
+		}
+		l.again, l.checked = now, now
+	}
+	start := now.Add(-later)
+	if start.Before(l.from) {
+		start = l.from
+	}
+	if !l.again.After(start) {
+		l.again = time.Time{}
+		return nil
+	}
+	some, first, err := newest(ctx, api, start, l.again)
+	if err != nil {
+		return err
+	}
+	i, j := l.index(first), l.index(l.again.Add(time.Millisecond))
+	l.lines = slices.Concat(merge(l.lines[:i:i], l.lines[i:j], some), l.lines[j:])
+	if l.again = first; !first.After(start) {
+		l.again = time.Time{}
+	}
+	return nil
 }
 
 // index is the place of the first line at or after t.

@@ -292,16 +292,36 @@ func (c *Connector) Symbols(ctx context.Context) ([]connector.SymbolSpec, error)
 		PriceFilter                                        struct{ TickSize num }
 		LotSizeFilter                                      struct{ MinOrderQty, MaxOrderQty, MaxMktOrderQty, QtyStep num }
 	}
-	list, err := pages[instrument](ctx, api, "/v5/market/instruments-info", url.Values{"category": {"linear"}, "limit": {"1000"}})
+	const path = "/v5/market/instruments-info"
+	list, err := pages[instrument](ctx, api, path, url.Values{"category": {"linear"}, "limit": {"1000"}})
+	if err != nil {
+		return nil, err
+	}
+	// Bybit leaves these out unless they are asked for.
+	early, err := pages[instrument](ctx, api, path, url.Values{"category": {"linear"}, "status": {"PreLaunch"}, "limit": {"1000"}})
 	if err != nil {
 		return nil, err
 	}
 	var out []connector.SymbolSpec
-	for _, i := range list {
-		if i.ContractType != "LinearPerpetual" || i.SettleCoin != "USDT" || i.Status != "Trading" {
+	seen := map[string]bool{}
+	for _, i := range append(list, early...) {
+		if i.SettleCoin != "USDT" || seen[i.Symbol] {
 			continue
 		}
+		seen[i.Symbol] = true
+		// The others are not traded here, but a position that somebody opened at
+		// Bybit can be closed.
+		directions, what := connector.CloseOnly, "future"
+		if i.ContractType == "LinearPerpetual" {
+			what = "perpetual future"
+			if i.Status == "Trading" {
+				directions = connector.Both
+			}
+		}
 		tick, lot := i.PriceFilter.TickSize, i.LotSizeFilter
+		if directions == connector.CloseOnly && (tick.price() == nil || lot.MinOrderQty.price() == nil || lot.MaxOrderQty.price() == nil || lot.QtyStep.price() == nil) {
+			continue // not open yet
+		}
 		if !tick.set || !lot.MinOrderQty.set || !lot.MaxOrderQty.set || !lot.QtyStep.set {
 			return nil, fmt.Errorf("Bybit gave no tick or no volume limits for %s", i.Symbol)
 		}
@@ -310,9 +330,9 @@ func (c *Connector) Symbols(ctx context.Context) ([]connector.SymbolSpec, error)
 			largest = lot.MaxMktOrderQty.Decimal // the platform has one limit for every kind
 		}
 		one := connector.DecimalFromInt(1)
-		out = append(out, connector.SymbolSpec{Name: i.Symbol, Description: i.BaseCoin + " perpetual future in USDT",
+		out = append(out, connector.SymbolSpec{Name: i.Symbol, Description: i.BaseCoin + " " + what + " in USDT",
 			VolumeMin: lot.MinOrderQty.Decimal, VolumeMax: largest, VolumeStep: lot.QtyStep.Decimal,
-			TickSize: tick.Decimal, TickValue: &tick.Decimal, ContractSize: &one, Digits: digits(tick.Decimal), TradeDirections: connector.Both})
+			TickSize: tick.Decimal, TickValue: &tick.Decimal, ContractSize: &one, Digits: digits(tick.Decimal), TradeDirections: directions})
 	}
 	return out, nil
 }

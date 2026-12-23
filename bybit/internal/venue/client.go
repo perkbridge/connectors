@@ -61,14 +61,14 @@ func coded(err error, codes ...int) bool {
 // refusal returns the error when Bybit said for certain that it did not do what
 // was asked. Every code that is not known to mean that is unclear, such as
 // 10000 (timeout), 10016 (internal error), 110079 (being processed) and
-// 110072 (the reference exists: the order may be ours). 10006 is a request that
+// 110072 and 110030 (the reference exists: the order may be ours). 10006 is a request that
 // was one too many.
 func refusal(err error) *apiError {
 	var e *apiError
 	if !errors.As(err, &e) {
 		return nil
 	}
-	validation := e.code >= 110001 && e.code <= 110199 && e.code != 110072 && e.code != 110079
+	validation := e.code >= 110001 && e.code <= 110199 && e.code != 110072 && e.code != 110030 && e.code != 110079
 	if validation || slices.Contains([]int{10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10017, 10024, 10027, 10028, 10029, 33004}, e.code) {
 		return e
 	}

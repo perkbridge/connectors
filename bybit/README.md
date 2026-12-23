@@ -14,7 +14,8 @@ It is not made or endorsed by Bybit.
 
 Not included: spot, inverse, USDC and dated contracts, options, stop-limit
 orders, hedge mode, portfolio margin. It never changes leverage, margin mode or
-position mode.
+position mode. A position in a dated USDT contract, or in one that is not fully
+trading, is shown and can be closed; no new one can be opened.
 
 ## Where you can use it
 
@@ -27,7 +28,8 @@ else.
 
 1. Use a **unified trading account** in **one-way mode**, with cross or isolated
    margin. Set the leverage at Bybit. Hedge mode is not supported: positions
-   of it are shown and can be closed, nothing else. Hedge mode on one symbol
+   of it are shown, can be closed and can get stops, nothing else; the trades of
+   a short one are listed under the symbol. Hedge mode on one symbol
    alone is only found when that symbol has a position; Bybit refuses orders on
    it.
 2. Create an API key with **Contract: Orders and Positions** and read-write
@@ -62,6 +64,9 @@ orders add to it.
 - Changing one stop of a position sends the other one again with its old price.
   Both are triggered by the last price then, also one that you set at Bybit to
   the mark price.
+- A trade that Bybit writes into its transaction log more than 30 minutes late
+  is found by a second look at the last 24 hours, every 10 minutes or so. One
+  that is later than a day is found after the next start.
 - After a start the connector reads the transaction log back to the beginning of
   the month, in steps. With thousands of trades this takes some seconds, and new
   positions wait for it.
@@ -84,6 +89,8 @@ with a demo account before the first release:
   that has not stops the reading of trades, and with it new positions;
 - what Bybit does with a close above the largest market order: its documents say
   that it splits it. The parts may have other references;
+- that Bybit does not change a line of the transaction log later. A changed line
+  would count twice until the next start;
 - how an order that closes "the whole position" looks (volume 0). The connector
   leaves it out of the open orders;
 - the numbers of three contracts against Bybit's own page.

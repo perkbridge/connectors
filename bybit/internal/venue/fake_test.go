@@ -2,6 +2,7 @@ package venue
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -254,7 +255,11 @@ func (f *fake) balance(q url.Values) (any, error) {
 
 func (f *fake) instruments(q url.Values) (any, error) {
 	var all []dict
+	asked := cmp.Or(q.Get("status"), "Trading")
 	add := func(in testkit.Instrument, contract, settle, status string) {
+		if status != asked {
+			return
+		}
 		all = append(all, dict{"symbol": in.Symbol, "contractType": contract, "status": status, "baseCoin": in.Base, "quoteCoin": in.Quote, "settleCoin": settle,
 			"priceFilter":   dict{"tickSize": in.Tick.String()},
 			"lotSizeFilter": dict{"minOrderQty": in.Min.String(), "maxOrderQty": in.Max.String(), "maxMktOrderQty": in.Max.String(), "qtyStep": in.Step.String(), "minNotionalValue": "5"}})
@@ -263,7 +268,7 @@ func (f *fake) instruments(q url.Values) (any, error) {
 		add(in, "LinearPerpetual", "USDT", "Trading")
 	}
 	other := f.b.Instruments()[0]
-	for _, x := range [][4]string{{"BTCPERP", "LinearPerpetual", "USDC", "Trading"}, {"BTCUSDT-25JUN27", "LinearFutures", "USDT", "Trading"}, {"NEWUSDT", "LinearPerpetual", "USDT", "PendingOpen"}} {
+	for _, x := range [][4]string{{"BTCPERP", "LinearPerpetual", "USDC", "Trading"}, {"BTCUSDT-25JUN27", "LinearFutures", "USDT", "Trading"}, {"NEWUSDT", "LinearPerpetual", "USDT", "PreLaunch"}} {
 		other.Symbol = x[0]
 		add(other, x[1], x[2], x[3])
 	}
