@@ -29,8 +29,7 @@ reference: {max_len: 36, alphabet: "a-z0-9-"}
 params:
   - name: api_url
     type: url
-    label: "Bybit environment"
-    help: "Demo Trading is https://api-demo.bybit.com, a real account is https://api.bybit.com. A key works with one of them only."
+    label: "Bybit address (Demo Trading: api-demo.bybit.com, real account: api.bybit.com)"
     required: true
     default: "https://api-demo.bybit.com"
     values: ["https://api-demo.bybit.com", "https://api.bybit.com"]
