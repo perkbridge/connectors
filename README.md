@@ -6,7 +6,7 @@ talks to your broker with your own key.
 
 | Connector | Broker | State |
 |---|---|---|
-| `bybit` | Bybit, USDT perpetual futures | planned, comes first |
+| [`bybit`](bybit) | Bybit, USDT perpetual futures | tested against a fake broker, not released |
 
 PerkBridge is not affiliated with these brokers, and they do not endorse this
 code. Whether you may trade at a broker where you live is between you and the

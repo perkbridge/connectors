@@ -1,0 +1,378 @@
+package venue
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/perkbridge/connector-go/connector"
+)
+
+const (
+	// kept is how long Bybit keeps the transaction log.
+	kept = 2 * 365 * 24 * time.Hour
+	// late is how far back every refresh reads again: Bybit may write a line
+	// some time after the trade.
+	late = 30 * time.Minute
+	// later is for a line that shows even after that, as Bybit warns for hours of
+	// extreme volatility: this much is read again every lookBack, a page with each
+	// refresh.
+	later    = 24 * time.Hour
+	lookBack = 10 * time.Minute
+	// memory is how much of the log stays here when nobody asks for more.
+	memory = 70 * 24 * time.Hour
+	// step is how many pages one step reads: few, so that a slow connection too
+	// gets some of them within the two seconds that the platform waits.
+	step = 4
+)
+
+// entry is a line of the transaction log: a trade with what it earned, funding,
+// a transfer, or anything else that changed the balance. ID is not unique:
+// funding and a trade can have the same one.
+type entry struct {
+	ID, Symbol, Category, Side, Type, Currency, TradeID, OrderID, OrderLinkID string
+	Qty, Size, TradePrice, Fee, CashFlow, Change                              num
+	TransactionTime                                                           millis
+}
+
+// trade says that e is an execution in a USDT contract; the others are balance
+// operations.
+func (e entry) trade() bool {
+	return e.Category == "linear" && slices.Contains([]string{"TRADE", "LIQUIDATION", "ADL"}, e.Type)
+}
+
+// order puts lines in an order that does not depend on how they were read.
+func (e entry) order(o entry) int {
+	return cmp.Or(e.TransactionTime.Compare(o.TransactionTime.Time), cmp.Compare(e.TradeID, o.TradeID), cmp.Compare(e.ID, o.ID), cmp.Compare(e.Type, o.Type), cmp.Compare(e.Size.String(), o.Size.String()))
+}
+
+// ledger is the part of the USDT transaction log that was read, without a gap
+// from its start to its end. What a trade earned stands only there, and the
+// platform asks for a month of it every few seconds: a refresh reads the new
+// lines only, and a first read that runs out of time goes on where it stopped.
+type ledger struct {
+	busy     chan struct{} // holds one token
+	from, to time.Time
+	lines    []entry
+	// again is where reading the last day again has come, going back; zero when
+	// it is done. checked is when it last began.
+	again, checked time.Time
+}
+
+func newLedger() *ledger {
+	l := &ledger{busy: make(chan struct{}, 1)}
+	l.busy <- struct{}{}
+	return l
+}
+
+// read returns the lines since a time, oldest first. They are at most as old as
+// fresh says. With again, a part of the last day may be read once more. The
+// caller must not change the lines.
+func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.busy:
+	}
+	defer func() { l.busy <- struct{}{} }()
+	since = time.UnixMilli(since.UnixMilli())
+	now := time.UnixMilli(api.now().UnixMilli())
+	// The first read, or like one: go back step by step. Also when the clock was
+	// ahead and is right now.
+	if now.Sub(l.to) > time.Hour || l.to.After(now.Add(time.Second)) || l.from.After(now) {
+		l.from, l.to, l.lines = now.Add(-time.Second), time.Time{}, nil
+		l.again, l.checked = time.Time{}, now
+	}
+	if fresh == 0 || now.Sub(l.to) > fresh {
+		start := l.to.Add(-late)
+		if start.Before(l.from) {
+			start = l.from
+		}
+		var news []entry
+		// A second more, because our idea of Bybit's clock is not exact.
+		for end := now.Add(time.Second); !end.Before(start); {
+			some, first, err := newest(ctx, api, start, end, step)
+			if err != nil {
+				return nil, err
+			}
+			news, end = append(some, news...), first.Add(-time.Millisecond)
+		}
+		// An answer can have shown that our clock was ahead.
+		if right := time.UnixMilli(api.now().UnixMilli()); right.Before(now) {
+			now = right
+		}
+		i := l.index(start)
+		l.lines, l.to = merge(l.lines[:i:i], l.lines[i:], news), now
+		if again {
+			l.readAgain(ctx, api, now)
+		}
+	}
+	for l.from.After(since) {
+		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond), step)
+		if err != nil {
+			return nil, err
+		}
+		l.lines, l.from = append(some, l.lines...), first
+	}
+	if old := now.Add(-memory); l.from.Before(old) && since.After(old) {
+		l.lines, l.from = slices.Clone(l.lines[l.index(old):]), old
+	}
+	return l.lines[l.index(since):], nil
+}
+
+// readAgain reads a page of the last day once more. It is an extra: what it
+// cannot read soon must not hold up the lines that are there, and waits for the
+// next round.
+func (l *ledger) readAgain(ctx context.Context, api *client, now time.Time) {
+	if l.again.IsZero() {
+		if now.Sub(l.checked) < lookBack {
+			return
+		}
+		l.again, l.checked = now, now
+	}
+	start := now.Add(-later)
+	if start.Before(l.from) {
+		start = l.from
+	}
+	if l.again.Before(start) {
+		l.again = time.Time{}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	some, first, err := newest(ctx, api, start, l.again, 1)
+	if err != nil {
+		l.again = time.Time{}
+		return
+	}
+	i, j := l.index(first), l.index(l.again.Add(time.Millisecond))
+	l.lines = slices.Concat(merge(l.lines[:i:i], l.lines[i:j], some), l.lines[j:])
+	l.again = first.Add(-time.Millisecond)
+}
+
+// index is the place of the first line at or after t.
+func (l *ledger) index(t time.Time) int {
+	i, _ := slices.BinarySearchFunc(l.lines, t, func(e entry, t time.Time) int {
+		if e.TransactionTime.Before(t) {
+			return -1
+		}
+		return 1
+	})
+	return i
+}
+
+// merge adds to lines what old and news have, each line once.
+func merge(lines, old, news []entry) []entry {
+	seen := map[entry]bool{}
+	var some []entry
+	for _, e := range append(slices.Clone(old), news...) {
+		if !seen[e] {
+			some = append(some, e)
+		}
+		seen[e] = true
+	}
+	slices.SortStableFunc(some, entry.order)
+	return append(lines, some...)
+}
+
+// newest reads the end of [from, to]: all of it, or as much as fits into some
+// (most) pages, since Bybit gives the newest lines first. It returns the lines, oldest
+// first, and the moment they start at.
+func newest(ctx context.Context, api *client, from, to time.Time, most int) ([]entry, time.Time, error) {
+	if start := to.Add(-week); from.Before(start) {
+		from = start
+	}
+	const path = "/v5/account/transaction-log"
+	q := url.Values{"accountType": {"UNIFIED"}, "currency": {"USDT"}, "startTime": {ms(from)}, "endTime": {ms(to)}, "limit": {"50"}}
+	list, more, err := somePages[entry](ctx, api, path, q, most)
+	if err != nil {
+		return nil, to, err
+	}
+	sorted := slices.IsSortedFunc(list, func(a, b entry) int { return b.TransactionTime.Compare(a.TransactionTime.Time) })
+	if more && (!sorted || list[len(list)-1].TransactionTime.Equal(list[0].TransactionTime.Time)) {
+		// Bybit does not document the order: then only the whole window will do.
+		if list, err = pages[entry](ctx, api, path, q); err != nil {
+			return nil, to, err
+		}
+		more = false
+	}
+	if more { // the last moment that was read may have more lines
+		from = list[len(list)-1].TransactionTime.Add(time.Millisecond)
+	}
+	list = slices.DeleteFunc(list, func(e entry) bool {
+		return e.TransactionTime.Before(from) || e.TransactionTime.After(to)
+	})
+	return merge(nil, nil, list), from, nil
+}
+
+// reach cuts a time to what the log keeps.
+func (c *client) reach(since time.Time) time.Time {
+	if oldest := c.now().Add(-kept); since.Before(oldest) {
+		return oldest
+	}
+	return since
+}
+
+// mark is a place in the deals: the next one is at this time or later, and
+// these at exactly this time were given already.
+type mark struct {
+	at   time.Time
+	done []string
+}
+
+func (m mark) String() string { return strings.Join(append([]string{ms(m.at)}, m.done...), "-") }
+
+func parseMark(s string) (mark, error) {
+	part := strings.Split(s, "-")
+	at, err := strconv.ParseInt(part[0], 10, 64)
+	if err != nil || at <= 0 {
+		return mark{}, errors.New("the cursor is not one of this connector's")
+	}
+	return mark{time.UnixMilli(at), part[1:]}, nil
+}
+
+func short(id string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	return strconv.FormatUint(uint64(h.Sum32()), 36)
+}
+
+// Deals implements connector.Connector.
+func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (connector.DealPage, error) {
+	api, err := c.connected()
+	if err != nil {
+		return connector.DealPage{}, err
+	}
+	m := mark{at: time.UnixMilli(api.reach(since).UnixMilli())}
+	fresh := time.Duration(0)
+	if cursor != "" {
+		if m, err = parseMark(cursor); err != nil {
+			return connector.DealPage{}, err
+		}
+		if len(m.done) == 0 {
+			fresh = 10 * time.Second // the next page of one read
+		}
+	}
+	lines, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
+	if err != nil {
+		return connector.DealPage{}, err
+	}
+	const most = 1000
+	p := connector.DealPage{HistoryFrom: api.now().Add(-kept)}
+	next := mark{at: m.at, done: slices.Clone(m.done)}
+	twice := map[string]int{}
+	for _, e := range lines {
+		if !e.trade() {
+			continue
+		}
+		d, err := deal(e)
+		if err != nil {
+			return connector.DealPage{}, err
+		}
+		if twice[d.ID]++; twice[d.ID] > 1 { // one trade that closed and opened, in two lines
+			d.ID += "/" + strconv.Itoa(twice[d.ID])
+		}
+		if d.Time.Equal(m.at) && slices.Contains(m.done, short(d.ID)) {
+			continue
+		}
+		if !d.Time.Equal(next.at) {
+			if len(p.Deals) >= most { // a page ends between two moments
+				p.HasMore, p.NextCursor = true, mark{at: d.Time}.String()
+				return p, nil
+			}
+			next = mark{at: d.Time}
+		}
+		// The cursor has room for 25. More at one moment come twice, not never.
+		if len(next.done) < 25 {
+			next.done = append(next.done, short(d.ID))
+		}
+		p.Deals = append(p.Deals, d)
+	}
+	p.NextCursor = next.String()
+	return p, nil
+}
+
+func deal(e entry) (connector.Deal, error) {
+	side, ok := sides[e.Side]
+	if !ok || !e.Qty.set || !e.Size.set || !e.TradePrice.set || !e.Fee.set || !e.CashFlow.set || e.TransactionTime.IsZero() {
+		return connector.Deal{}, fmt.Errorf("Bybit gave an incomplete trade of %s (%s)", e.Symbol, e.Type)
+	}
+	id := e.TradeID
+	if id == "" {
+		id = e.key()
+	}
+	d := connector.Deal{ID: id, OrderID: e.OrderID, PositionID: e.Symbol, Symbol: e.Symbol, Side: side, Volume: e.Qty.Decimal, Price: e.TradePrice.Decimal,
+		Time: e.TransactionTime.Time, Fee: e.Fee.Neg(), Profit: &e.CashFlow.Decimal, Swap: &connector.Decimal{}, Reference: e.OrderLinkID, Entry: connector.EntryIn}
+	// Size is what the position is after the trade, negative when short.
+	size, qty := e.Size.Rat(), e.Qty.Rat()
+	if side == connector.Sell {
+		size.Neg(size)
+	}
+	// Both now count in the direction of the trade.
+	switch {
+	case size.Sign() <= 0:
+		d.Entry = connector.EntryOut
+	case size.Cmp(qty) < 0:
+		d.Entry = connector.EntryInOut
+	}
+	return d, nil
+}
+
+// key is an id for a line that has no trade: with the time, because Bybit gives
+// the same id to more than one line.
+func (e entry) key() string {
+	return fmt.Sprintf("%s-%s-%s", e.Type, short(e.ID+" "+e.Symbol+" "+e.TradeID+" "+e.Change.String()), ms(e.TransactionTime.Time))
+}
+
+var movements = map[string]connector.BalanceOpKind{
+	"TRANSFER_IN": connector.Deposit, "TRANSFER_OUT": connector.Withdrawal,
+	"SETTLEMENT": connector.Interest, // funding
+	"INTEREST":   connector.Interest,
+	"AIRDROP":    connector.Credit, "BONUS": connector.Credit, "BONUS_RECOLLECT": connector.Credit,
+	"BONUS_TRANSFER_IN": connector.Credit, "BONUS_TRANSFER_OUT": connector.Credit,
+	"FEE_REFUND": connector.Fee,
+}
+
+// BalanceOps implements connector.BalanceOpsProvider: every line of the log that
+// changed the USDT balance and is not a trade in a USDT contract.
+func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.BalanceOps, error) {
+	api, err := c.connected()
+	if err != nil {
+		return connector.BalanceOps{}, err
+	}
+	from := api.reach(since)
+	lines, err := api.log.read(ctx, api, from, 0, false)
+	if err != nil {
+		return connector.BalanceOps{}, err
+	}
+	out := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: from}
+	twice := map[string]int{}
+	for _, e := range lines {
+		if e.trade() {
+			continue
+		}
+		if e.Type == "" || !e.Change.set || e.TransactionTime.IsZero() {
+			return connector.BalanceOps{}, errors.New("Bybit gave an incomplete transaction")
+		}
+		if e.Change.IsZero() {
+			continue
+		}
+		kind, ok := movements[e.Type]
+		if !ok {
+			kind = connector.Adjustment
+		}
+		id := e.key()
+		if twice[id]++; twice[id] > 1 {
+			id += "/" + strconv.Itoa(twice[id])
+		}
+		out.Ops = append(out.Ops, connector.BalanceOp{ID: id, Time: e.TransactionTime.Time, Kind: kind, Amount: e.Change.Decimal, Currency: "USDT", Comment: strings.TrimSpace(e.Type + " " + e.Symbol)})
+	}
+	return out, nil
+}

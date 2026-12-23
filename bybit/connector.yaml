@@ -1,0 +1,44 @@
+schema: perkbridge.connector/v1
+name: bybit
+language: go
+entry: ./cmd/bybit
+go: "1.27"
+account_kind: margin
+# Bybit allows 120 requests per second and address, and 10 orders per second and account.
+rate_limit_per_second: 20
+optional: [] # the methods left out: none
+venue:
+  position_model: netting
+  position_id: synthetic
+  stops: position
+  order_kinds: [market, limit, stop]
+  time_in_force: [gtc, ioc, fok]
+  close_kinds: [by_position]
+  partial_close: true
+  volume_unit: units
+  price_unit: tick
+  market_data: {mode: poll, delayed: false}
+  # A demo account keeps its orders for 7 days, and one search covers 7 days.
+  history_search: {by: reference, window_days: 5, statement_source: none}
+  settle_margin_ms: 5000
+  session: {kind: api_key, reauth_days: 0, one_session_per_login: false, daily_restart: false, needs_person_for_reauth: false, max_login_attempts: 3}
+  data_quality: fresh
+  venue_time: {zone: Etc/UTC, close_rule: continuous}
+  features: [position_stops, balance_ops, tick_values]
+reference: {max_len: 36, alphabet: "a-z0-9-"}
+params:
+  - name: api_url
+    type: url
+    label: "Bybit address (Demo Trading: api-demo.bybit.com, real account: api.bybit.com)"
+    required: true
+    default: "https://api-demo.bybit.com"
+    values: ["https://api-demo.bybit.com", "https://api.bybit.com"]
+    egress: true
+    server: true
+credentials:
+  - {name: uid, type: string, label: "Bybit UID", required: true, identity: true}
+  - {name: api_key, type: secret, label: "API key", required: true}
+  - {name: api_secret, type: secret, label: "API secret", required: true}
+network:
+  hosts: []
+deadlines: {read_s: 10, write_s: 15}
