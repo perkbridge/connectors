@@ -1,3 +1,5 @@
 # Changes
 
-Nothing is released yet.
+## 1.0.0
+
+In preparation, not released. The first version.

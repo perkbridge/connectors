@@ -31,9 +31,8 @@ const (
 // is stricter than Bybit where the documents leave something open: every last
 // page has a cursor, and an unknown field is refused.
 type fake struct {
-	b    *testkit.Broker
-	mux  *http.ServeMux
-	host string
+	b   *testkit.Broker
+	mux *http.ServeMux
 	// noKeyInfo: this is a demo account that cannot be asked about its key.
 	noKeyInfo bool
 	wallet    map[string][]string // more rights of the key

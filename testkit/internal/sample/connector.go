@@ -84,6 +84,7 @@ type Bugs struct {
 	CloseUnseenRejected  bool
 	CloseUnseenAgain     bool
 	DealsSkipTooMany     bool
+	PositionWithoutSwap  bool
 	OpsCoverEverything   bool
 }
 
@@ -324,7 +325,11 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 	ps, err := all[testkit.Position](ctx, c, "/positions", nil)
 	var out []connector.Position
 	for _, p := range ps {
-		out = append(out, connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: p.Side, Volume: p.Volume, Price: p.Price, SL: p.SL, TP: p.TP, OpenedAt: p.Opened})
+		x := connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: p.Side, Volume: p.Volume, Price: p.Price, SL: p.SL, TP: p.TP, OpenedAt: p.Opened, Profit: &connector.Decimal{}, Swap: &connector.Decimal{}}
+		if c.bugs.PositionWithoutSwap {
+			x.Swap = nil
+		}
+		out = append(out, x)
 	}
 	return out, err
 }
