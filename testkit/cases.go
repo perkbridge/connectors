@@ -1475,13 +1475,14 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 	}
 	r.Broker.Move(connector.Deposit, "", connector.MustDecimal("250"))
 	r.Broker.Move(connector.Withdrawal, "", connector.MustDecimal("-40.5"))
+	r.Broker.Age(2 * time.Hour)
 	if err := r.trade(60); err != nil { // trades are not balance operations
 		return err
 	}
-	for range 60 {
-		r.Broker.Move(connector.Interest, r.Symbol, connector.MustDecimal("-0.0125"))
+	for n := range 60 { // each its own amount, to tell them apart
+		r.Broker.Move(connector.Interest, r.Symbol, connector.MustDecimal(fmt.Sprintf("-0.01%02d", n+1)))
 	}
-	since := time.Now().Add(-time.Hour)
+	since := time.Now().Add(-3 * time.Hour)
 	read := func(ctx context.Context, since time.Time) (connector.BalanceOps, error) {
 		return timed(ctx, func(ctx context.Context) (connector.BalanceOps, error) { return ops.BalanceOps(ctx, since) })
 	}
@@ -1493,18 +1494,36 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 	if len(got.Ops) != len(want) {
 		return fmt.Errorf("BalanceOps: %d operations, the broker has %d", len(got.Ops), len(want))
 	}
+	// The id may be the connector's own, for a broker whose ids are not unique.
+	// The platform needs one for each operation, the same in every read: it
+	// counts an operation with another id again.
+	ids := map[string]string{} // by amount
 	seen := map[string]bool{}
 	for _, w := range want {
-		// The id may be the connector's own, for a broker whose ids are not
-		// unique: the platform only needs one for each operation.
-		i := slices.IndexFunc(got.Ops, func(o connector.BalanceOp) bool {
-			return !seen[o.ID] && o.Amount.Equal(w.Amount) && o.Currency != "" && o.Time.Sub(w.Time).Abs() < time.Second && (w.Symbol != "" || o.Kind == w.Kind)
-		})
+		i := slices.IndexFunc(got.Ops, func(o connector.BalanceOp) bool { return o.Amount.Equal(w.Amount) })
 		if i < 0 {
-			return fmt.Errorf("BalanceOps: %+v is missing or different, or its id came twice", w)
+			return fmt.Errorf("BalanceOps: %+v is missing", w)
 		}
-		seen[got.Ops[i].ID] = true
+		o := got.Ops[i]
+		if o.ID == "" || seen[o.ID] {
+			return fmt.Errorf("BalanceOps: the id %q is empty or came twice", o.ID)
+		}
+		if o.Currency == "" || o.Time.Sub(w.Time).Abs() > time.Second || w.Symbol == "" && o.Kind != w.Kind {
+			return fmt.Errorf("BalanceOps: %+v, the broker has %+v", o, w)
+		}
+		seen[o.ID], ids[w.Amount.String()] = true, o.ID
 	}
+	r.Broker.Move(connector.Deposit, "", connector.MustDecimal("75"))
+	again, err := read(ctx, time.Now().Add(-time.Hour)) // without the first operations
+	if r.heard(err) != nil || len(again.Ops) < 61 {
+		return fmt.Errorf("BalanceOps, again: %d operations, %v", len(again.Ops), err)
+	}
+	for _, o := range again.Ops {
+		if id, ok := ids[o.Amount.String()]; ok && id != o.ID {
+			return fmt.Errorf("BalanceOps: the operation %s has the id %s in the next read", id, o.ID)
+		}
+	}
+	want = r.Broker.Movements()
 	ages := time.Now().Add(-10 * 365 * 24 * time.Hour)
 	if got, err := read(ctx, ages); r.heard(err) == nil && got.Complete && !got.CoveredFrom.After(ages) {
 		return fmt.Errorf("BalanceOps says that it covered ten years, from %s", got.CoveredFrom)

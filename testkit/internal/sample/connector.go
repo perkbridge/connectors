@@ -86,6 +86,7 @@ type Bugs struct {
 	DealsSkipTooMany     bool
 	PositionWithoutSwap  bool
 	OpsShareID           bool
+	OpsIDIsPlace         bool
 	OpsCoverEverything   bool
 }
 
@@ -643,6 +644,12 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 	for _, m := range moves {
 		if c.bugs.OpsShareID && m.Symbol != "" {
 			m.ID = m.Symbol
+		}
+		if c.bugs.OpsIDIsPlace {
+			if m.Time.Before(since) {
+				continue
+			}
+			m.ID = strconv.Itoa(len(b.Ops) + 1)
 		}
 		b.Ops = append(b.Ops, connector.BalanceOp{ID: m.ID, Time: m.Time, Kind: m.Kind, Amount: m.Amount, Currency: "USDT"})
 	}
