@@ -50,7 +50,7 @@ var (
 	reName    = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 	reVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 	// A release holds source only, and nothing that changes where it is built from.
-	refused = []string{".a", ".o", ".so", ".syso", ".exe", ".zip", ".pem", ".key", ".env"}
+	refused = []string{".a", ".o", ".so", ".syso", ".exe", ".zip", ".pem", ".key"}
 )
 
 func run(repo, name, version, ref, out string) (result, error) {
@@ -66,6 +66,9 @@ func run(repo, name, version, ref, out string) (result, error) {
 		return result{}, fmt.Errorf("no commit %s: %w", from, err)
 	}
 	r := result{commit: strings.TrimSpace(string(commit)), file: filepath.Join(out, name+"-"+version+".zip")}
+	if ref != "" {
+		r.file = filepath.Join(out, name+"-"+version+"-trial-"+r.commit[:12]+".zip")
+	}
 	files, err := read(repo, r.commit, name)
 	if err != nil {
 		return result{}, err
@@ -122,7 +125,7 @@ func check(name, version string, files []file, license []byte) error {
 	has := map[string][]byte{}
 	for _, f := range files {
 		has[f.path] = f.data
-		if base := path.Base(f.path); base == "go.work" || base == "go.work.sum" || strings.HasPrefix(f.path, "vendor/") || slices.Contains(refused, path.Ext(base)) {
+		if base := path.Base(f.path); base == "go.work" || base == "go.work.sum" || strings.HasPrefix(f.path, "vendor/") || strings.HasPrefix(base, ".env") || slices.Contains(refused, path.Ext(base)) {
 			return fmt.Errorf("%s does not belong in a release", f.path)
 		}
 	}

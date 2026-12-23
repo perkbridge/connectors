@@ -41,6 +41,7 @@ const (
 	NoSuchOrder   Refusal = "no such open order"
 	NoSuchPos     Refusal = "no such position"
 	NoChange      Refusal = "nothing to change"
+	NoSuchType    Refusal = "unknown order type or time in force"
 	ReadOnlyKey   Refusal = "the key may only read"
 )
 
@@ -48,16 +49,18 @@ const (
 type Order struct {
 	ID, Reference, Symbol string
 	Side                  connector.Side
-	Kind                  connector.OrderKind // Market, Limit or Stop (a stop becomes a market order)
-	TIF                   connector.TimeInForce
+	Kind                  connector.OrderKind   // Market, Limit or Stop (a stop becomes a market order)
+	TIF                   connector.TimeInForce // GTC (also when empty), IOC or FOK
 	Volume                connector.Decimal
 	Price                 *connector.Decimal // a limit's price or a stop's trigger
 	SL, TP                *connector.Decimal // for the whole position once it fills
 	ReduceOnly            bool
-	State                 connector.OrderState
-	Reason                string // of a refusal after the order was received
-	Created, Updated      time.Time
-	Fills                 []Fill
+	// State is Working while the order rests, also after a part filled. An order
+	// that ended with a part of its volume is Cancelled and has Fills.
+	State            connector.OrderState
+	Reason           string // of a refusal after the order was received
+	Created, Updated time.Time
+	Fills            []Fill
 }
 
 // Filled is the volume filled so far.
@@ -68,6 +71,9 @@ func (o Order) Filled() connector.Decimal {
 	}
 	return sum
 }
+
+// Open is the volume that has not filled.
+func (o Order) Open() connector.Decimal { return add(o.Volume, o.Filled().Neg()) }
 
 // Fill is one execution.
 type Fill struct {
@@ -109,8 +115,6 @@ type Key struct {
 type Options struct {
 	Instruments []Instrument
 	Balance     connector.Decimal
-	// ReuseReference accepts a reference again once its first order is finished.
-	ReuseReference bool
 	// ForgetAfter is how long an order that ended without a fill is kept.
 	ForgetAfter time.Duration
 }
@@ -132,6 +136,8 @@ type Broker struct {
 	moves     []Movement
 
 	fillNext   *connector.Decimal
+	splitNext  int
+	reuse      bool
 	refuseNext string
 	holdNext   int
 	held       []*heldOrder
@@ -185,6 +191,35 @@ func (b *Broker) FillNext(volume connector.Decimal) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.fillNext = &volume
+}
+
+// SplitNext lets the next order that fills do so in this many parts, each at a
+// worse price.
+func (b *Broker) SplitNext(parts int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.splitNext = parts
+}
+
+// FillPart fills a part of a resting order, which goes on resting.
+func (b *Broker) FillPart(reference string, volume connector.Decimal) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, o := range b.orders {
+		if o.Reference == reference && o.State == connector.StateWorking && volume.Cmp(o.Open()) < 0 {
+			b.fill(o, volume, *o.Price)
+			return nil
+		}
+	}
+	return NoSuchOrder
+}
+
+// ReuseReferences accepts a reference again once its first order is finished,
+// as some brokers do.
+func (b *Broker) ReuseReferences() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.reuse = true
 }
 
 // RefuseNext receives the next order without complaint and refuses it after.
@@ -285,8 +320,12 @@ func (b *Broker) Submit(o Order) (Order, error) {
 	if in == nil {
 		return Order{}, UnknownSymbol
 	}
+	if !slices.Contains([]connector.OrderKind{connector.Market, connector.Limit, connector.Stop}, o.Kind) ||
+		!slices.Contains([]connector.TimeInForce{"", connector.GTC, connector.IOC, connector.FOK}, o.TIF) {
+		return Order{}, NoSuchType
+	}
 	if o.Reference != "" && slices.ContainsFunc(b.orders, func(x *Order) bool {
-		return x.Reference == o.Reference && (!b.opt.ReuseReference || x.State == connector.StateWorking)
+		return x.Reference == o.Reference && (!b.reuse || x.State == connector.StateWorking)
 	}) {
 		return Order{}, Duplicate
 	}
@@ -353,7 +392,7 @@ func (b *Broker) match(o *Order, in *Instrument) {
 			return
 		}
 	}
-	volume := o.Volume
+	volume := o.Open()
 	if p := b.positions[o.Symbol]; o.ReduceOnly {
 		if p == nil || p.Side == o.Side {
 			b.end(o, connector.StateCancelled)
@@ -369,15 +408,31 @@ func (b *Broker) match(o *Order, in *Instrument) {
 		}
 		b.fillNext = nil
 	}
-	if volume.Sign() > 0 {
-		b.fill(o, volume, price)
+	if o.TIF == connector.FOK && volume.Cmp(o.Open()) < 0 {
+		volume = connector.Decimal{}
 	}
-	switch {
-	case volume.Cmp(o.Volume) == 0:
+	worse := in.Tick
+	if !buy {
+		worse = worse.Neg()
+	}
+	if o.Kind == connector.Limit {
+		worse = connector.Decimal{}
+	}
+	for rest := volume; rest.Sign() > 0; b.splitNext-- {
+		part := rest
+		if b.splitNext > 1 {
+			part = in.Step
+		}
+		if part.Cmp(rest) > 0 {
+			part = rest
+		}
+		b.fill(o, part, price)
+		rest, price = add(rest, part.Neg()), add(price, worse)
+	}
+	b.splitNext = 0
+	if o.Open().IsZero() {
 		b.end(o, connector.StateFilled)
-	case volume.Sign() > 0:
-		b.end(o, connector.StatePartiallyFilled)
-	default:
+	} else {
 		b.end(o, connector.StateCancelled)
 	}
 }

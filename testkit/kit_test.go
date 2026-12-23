@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/perkbridge/connector-go/connector"
 	"github.com/perkbridge/connectors/testkit"
@@ -23,9 +24,15 @@ func rig(bugs sample.Bugs) func(testing.TB) *testkit.Rig {
 			Env:      connector.Env{Credentials: connector.NewCredentials(map[string]string{"api_key": sample.Secret})},
 			BadLogin: connector.NewCredentials(map[string]string{"api_key": "another-secret"}),
 			Place:    testkit.Endpoint{Method: http.MethodPost, Path: "/order"},
-			TooMany:  sample.TooMany, Hosts: []string{sample.Host},
+			Cancel:   testkit.Endpoint{Method: http.MethodPost, Path: "/cancel"},
+			Modify:   []testkit.Endpoint{{Method: http.MethodPost, Path: "/amend"}, {Method: http.MethodPost, Path: "/stops"}},
+			Account:  connector.Account{Login: sample.Login, Server: sample.Host, TradeMode: connector.Demo, Currency: "USDT"},
+			Kinds:    []connector.OrderKind{connector.Market, connector.Limit, connector.Stop},
+			TIFs:     []connector.TimeInForce{connector.GTC, connector.IOC},
+			Window:   25 * 24 * time.Hour,
+			TooMany:  sample.TooMany, Unclear: sample.Unclear, Hosts: []string{sample.Host},
 		}
-		for _, p := range []string{"/time", "/account", "/instruments", "/positions", "/bars", "/open", "/history", "/fills", "/moves"} {
+		for _, p := range []string{"/time", "/account", "/key", "/instruments", "/positions", "/bars", "/open", "/history", "/fills", "/moves"} {
 			r.Allowed = append(r.Allowed, testkit.Endpoint{Method: http.MethodGet, Path: p})
 		}
 		for _, p := range []string{"/order", "/cancel", "/amend", "/stops"} {
@@ -44,35 +51,57 @@ func TestMistakes(t *testing.T) {
 		bugs sample.Bugs
 		by   []string
 	}{
-		"5xx is rejected":          {sample.Bugs{Error5xxIsRejected: true}, []string{"order-answer-lost", "order-request-lost", "order-bad-gateway", "order-server-error", "order-garbage", "order-slow", "close-answer-lost"}},
-		"duplicate is rejected":    {sample.Bugs{DuplicateIsRejected: true}, []string{"duplicate-reference"}},
-		"received is filled":       {sample.Bugs{ReceivedIsFilled: true}, []string{"received-not-placed", "refused-later", "partial-fill", "pending-orders"}},
-		"retries":                  {sample.Bugs{Retries: true}, []string{"order-answer-lost", "order-request-lost", "order-bad-gateway", "close-answer-lost", "too-many-requests"}},
-		"no reduce-only":           {sample.Bugs{NoReduceOnly: true}, []string{"close-never-opens"}},
-		"close without look":       {sample.Bugs{CloseWithoutLook: true}, []string{"close-never-opens"}},
-		"find swallows errors":     {sample.Bugs{FindSwallowsErrors: true}, []string{"find-incomplete", "filled-while-down"}},
-		"find asks orders only":    {sample.Bugs{FindOnlyOrders: true}, []string{"forgotten-order", "market-order"}},
-		"find covers everything":   {sample.Bugs{FindCoversEverything: true}, []string{"not-found"}},
-		"first page only":          {sample.Bugs{FirstPageOnly: true}, []string{"pending-orders", "deals", "balance-ops"}},
-		"orders always complete":   {sample.Bugs{OrdersAlwaysComplete: true}, []string{"orders-incomplete"}},
-		"ignores withdraw":         {sample.Bugs{IgnoresWithdraw: true}, []string{"key-can-withdraw"}},
-		"ignores hedge":            {sample.Bugs{IgnoresHedge: true}, []string{"account-mode"}},
-		"drops the stop loss":      {sample.Bugs{DropsStopLoss: true}, []string{"market-order", "pending-orders", "stop-loss"}},
-		"modify clears the other":  {sample.Bugs{ModifyClearsOther: true}, []string{"modify-position", "modify-order"}},
-		"leaks a secret":           {sample.Bugs{LeaksSecret: true}, []string{"order-answer-lost", "outage"}},
-		"another address":          {sample.Bugs{OtherAddress: true}, []string{"account", "deals"}},
-		"own clock":                {sample.Bugs{OwnClock: true}, []string{"clock"}},
-		"refused login is error":   {sample.Bugs{LoginRefusedIsError: true}, []string{"login-refused"}},
-		"ignores the deadline":     {sample.Bugs{NoContext: true}, []string{"order-slow"}},
-		"deals without profit":     {sample.Bugs{DealsWithoutProfit: true}, []string{"market-order", "close", "deals"}},
-		"deals skip after error":   {sample.Bugs{ForgetsCursor: true}, []string{"deals-incomplete"}},
-		"forming bar":              {sample.Bugs{FormingBar: true}, []string{"bars"}},
-		"429 is any error":         {sample.Bugs{NoRateLimit: true}, []string{"too-many-requests"}},
-		"garbage is empty":         {sample.Bugs{GarbageIsEmpty: true}, []string{"outage"}},
-		"partial is filled":        {sample.Bugs{PartialIsFilled: true}, []string{"partial-fill"}},
-		"fee with the wrong sign":  {sample.Bugs{FeeSign: true}, []string{"deals"}},
-		"connected after the end":  {sample.Bugs{StaysConnected: true}, []string{"disconnect"}},
-		"cancel is always success": {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
+		"5xx is rejected":            {sample.Bugs{Error5xxIsRejected: true}, []string{"order-answer-lost", "order-request-lost", "order-bad-gateway", "order-server-error", "order-garbage", "order-slow", "close-answer-lost"}},
+		"duplicate is rejected":      {sample.Bugs{DuplicateIsRejected: true}, []string{"duplicate-reference"}},
+		"received is filled":         {sample.Bugs{ReceivedIsFilled: true}, []string{"received-not-placed", "refused-later", "partial-fill", "pending-orders"}},
+		"retries":                    {sample.Bugs{Retries: true}, []string{"order-answer-lost", "order-request-lost", "order-bad-gateway", "close-answer-lost", "too-many-requests"}},
+		"no reduce-only":             {sample.Bugs{NoReduceOnly: true}, []string{"close-never-opens"}},
+		"close without look":         {sample.Bugs{CloseWithoutLook: true}, []string{"close-never-opens"}},
+		"find swallows errors":       {sample.Bugs{FindSwallowsErrors: true}, []string{"find-incomplete", "filled-while-down"}},
+		"find asks orders only":      {sample.Bugs{FindOnlyOrders: true}, []string{"forgotten-order", "market-order"}},
+		"find covers everything":     {sample.Bugs{FindCoversEverything: true}, []string{"not-found"}},
+		"first page only":            {sample.Bugs{FirstPageOnly: true}, []string{"pending-orders", "deals", "balance-ops"}},
+		"orders always complete":     {sample.Bugs{OrdersAlwaysComplete: true}, []string{"orders-incomplete"}},
+		"ignores withdraw":           {sample.Bugs{IgnoresWithdraw: true}, []string{"key-can-withdraw"}},
+		"ignores hedge":              {sample.Bugs{IgnoresHedge: true}, []string{"account-mode"}},
+		"drops the stop loss":        {sample.Bugs{DropsStopLoss: true}, []string{"market-order", "pending-orders", "stop-loss"}},
+		"modify clears the other":    {sample.Bugs{ModifyClearsOther: true}, []string{"modify-position", "modify-order"}},
+		"leaks a secret":             {sample.Bugs{LeaksSecret: true}, []string{"order-answer-lost", "outage"}},
+		"another address":            {sample.Bugs{OtherAddress: true}, []string{"account", "deals"}},
+		"own clock":                  {sample.Bugs{OwnClock: true}, []string{"clock"}},
+		"refused login is error":     {sample.Bugs{LoginRefusedIsError: true}, []string{"login-refused"}},
+		"ignores the deadline":       {sample.Bugs{NoContext: true}, []string{"order-slow"}},
+		"deals without profit":       {sample.Bugs{DealsWithoutProfit: true}, []string{"market-order", "close", "deals"}},
+		"deals skip after error":     {sample.Bugs{ForgetsCursor: true}, []string{"deals-incomplete"}},
+		"forming bar":                {sample.Bugs{FormingBar: true}, []string{"bars"}},
+		"429 is any error":           {sample.Bugs{NoRateLimit: true}, []string{"too-many-requests"}},
+		"garbage is empty":           {sample.Bugs{GarbageIsEmpty: true}, []string{"outage"}},
+		"partial is filled":          {sample.Bugs{PartialIsFilled: true}, []string{"partial-fill"}},
+		"fee with the wrong sign":    {sample.Bugs{FeeSign: true}, []string{"deals"}},
+		"connected after the end":    {sample.Bugs{StaysConnected: true}, []string{"disconnect"}},
+		"unclear is rejected":        {sample.Bugs{UnclearIsRejected: true}, []string{"order-unclear", "order-unclear-lost", "changes-lost"}},
+		"sent again when not seen":   {sample.Bugs{SendsAgainUnseen: true}, []string{"received-not-placed"}},
+		"sent again later":           {sample.Bugs{SendsAgainLater: true}, []string{"order-answer-lost", "order-bad-gateway", "close-answer-lost"}},
+		"stop loss after the order":  {sample.Bugs{StopLossSecond: true}, []string{"stop-loss-with-order"}},
+		"change is rejected":         {sample.Bugs{ChangeIsRejected: true}, []string{"changes-lost"}},
+		"change is sent again":       {sample.Bugs{ChangeRetries: true}, []string{"changes-lost"}},
+		"sends any kind":             {sample.Bugs{SendsAnyKind: true}, []string{"unsupported"}},
+		"drops the time in force":    {sample.Bugs{DropsTIF: true}, []string{"unsupported"}},
+		"key in the address":         {sample.Bugs{KeyInURL: true}, []string{"account"}},
+		"wrong currency":             {sample.Bugs{WrongCurrency: true}, []string{"account"}},
+		"rights not read":            {sample.Bugs{IgnoresRightsError: true}, []string{"connect-incomplete"}},
+		"any error is refused login": {sample.Bugs{AnyErrorIsLogin: true}, []string{"connect-incomplete"}},
+		"first fill only":            {sample.Bugs{FindFirstFill: true}, []string{"many-fills"}},
+		"find ignores orders":        {sample.Bugs{FindIgnoresOrders: true}, []string{"find-incomplete"}},
+		"find of seven days":         {sample.Bugs{FindSevenDays: true}, []string{"old-orders"}},
+		"find without stops":         {sample.Bugs{FindNoStops: true}, []string{"triggered-stop", "pending-orders"}},
+		"forgotten is filled":        {sample.Bugs{ForgottenIsFilled: true}, []string{"forgotten-order"}},
+		"part is still working":      {sample.Bugs{PartIsStillWorking: true}, []string{"partial-fill", "fills-while-resting"}},
+		"limit orders not read":      {sample.Bugs{OrdersIgnoreLimits: true}, []string{"orders-incomplete"}},
+		"whole volume in the book":   {sample.Bugs{OrdersTotalVolume: true}, []string{"fills-while-resting"}},
+		"balance ops not read":       {sample.Bugs{OpsIgnoreError: true}, []string{"balance-ops"}},
+		"balance ops of ten years":   {sample.Bugs{OpsCoverEverything: true}, []string{"balance-ops"}},
+		"cancel is always success":   {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, by := range m.by {

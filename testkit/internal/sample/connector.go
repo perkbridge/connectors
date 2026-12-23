@@ -49,6 +49,28 @@ type Bugs struct {
 	FeeSign              bool
 	StaysConnected       bool // after Disconnect
 	CancelIsFilled       bool // cancelling a finished order counts as success
+	UnclearIsRejected    bool // every code of the broker is taken for a refusal
+	SendsAgainUnseen     bool // an order that cannot be read back yet is sent again
+	SendsAgainLater      bool // in the background
+	StopLossSecond       bool // the stop loss follows in a request of its own
+	ChangeIsRejected     bool // a cancel or change without an answer
+	ChangeRetries        bool
+	SendsAnyKind         bool // also kinds and times in force it does not know
+	DropsTIF             bool
+	KeyInURL             bool
+	WrongCurrency        bool
+	IgnoresRightsError   bool // the key's rights could not be read
+	AnyErrorIsLogin      bool // at Connect
+	FindFirstFill        bool
+	FindIgnoresOrders    bool // the orders could not be read
+	FindSevenDays        bool // but says that it covered more
+	FindNoStops          bool
+	ForgottenIsFilled    bool
+	PartIsStillWorking   bool // an order that ended with a part never ends
+	OrdersIgnoreLimits   bool // the limit orders could not be read
+	OrdersTotalVolume    bool // the whole volume instead of what is open
+	OpsIgnoreError       bool
+	OpsCoverEverything   bool
 }
 
 // Connector is the connector to the sample broker.
@@ -92,6 +114,9 @@ func (c *Connector) call(ctx context.Context, method, path string, q url.Values,
 	if c.bugs.NoContext && method == http.MethodPost {
 		ctx = context.WithoutCancel(ctx)
 	}
+	if c.bugs.KeyInURL {
+		q = url.Values{"key": {c.key.Reveal()}}
+	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+Host+path+"?"+q.Encode(), payload)
 	if err != nil {
 		return "", err
@@ -125,6 +150,9 @@ func (c *Connector) call(ctx context.Context, method, path string, q url.Values,
 			return "", nil
 		}
 		return "", fmt.Errorf("the answer cannot be read: %w", err)
+	}
+	if e.Code == string(unclear) && !c.bugs.UnclearIsRejected {
+		return "", errors.New(e.Code)
 	}
 	if e.Code != "" {
 		return "", refused(e.Code)
@@ -193,17 +221,21 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	}
 	var a accountBody
 	_, err := c.read(ctx, "/account", nil, &a)
-	if errors.Is(err, refused("login")) && !c.bugs.LoginRefusedIsError {
+	if errors.Is(err, refused("login")) && !c.bugs.LoginRefusedIsError || err != nil && c.bugs.AnyErrorIsLogin {
 		return c.set(connector.Session{State: connector.Locked, Reason: connector.LoginRefused}), nil
 	}
 	if err != nil {
 		return connector.Session{}, err
 	}
+	var k testkit.Key
+	if _, err := c.read(ctx, "/key", nil, &k); err != nil && !c.bugs.IgnoresRightsError {
+		return connector.Session{}, err
+	}
 	s := connector.Session{State: connector.Connected}
 	switch {
-	case a.Withdraw && !c.bugs.IgnoresWithdraw:
+	case k.Withdraw && !c.bugs.IgnoresWithdraw:
 		s.CloseOnly, s.Detail = connector.KeyCanWithdraw, "switch off the key's right to withdraw"
-	case a.Hedge && !c.bugs.IgnoresHedge:
+	case k.Hedge && !c.bugs.IgnoresHedge:
 		s.CloseOnly, s.Detail = connector.AccountMode, "switch the account to one position per symbol"
 	}
 	return c.set(s), nil
@@ -241,7 +273,11 @@ func (c *Connector) Account(ctx context.Context) (connector.Account, error) {
 	if _, err := c.read(ctx, "/account", nil, &a); err != nil {
 		return connector.Account{}, err
 	}
-	return connector.Account{Login: "1", Server: Host, TradeMode: connector.Demo, Currency: "USDT", Balance: a.Balance, Equity: a.Equity, TradingAllowed: true, ServerTime: a.Time}, nil
+	currency := "USDT"
+	if c.bugs.WrongCurrency {
+		currency = "USD"
+	}
+	return connector.Account{Login: Login, Server: Host, TradeMode: connector.Demo, Currency: currency, Balance: a.Balance, Equity: a.Equity, TradingAllowed: true, ServerTime: a.Time}, nil
 }
 
 // Symbols implements connector.Connector.
@@ -278,12 +314,20 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 
 // Orders implements connector.Connector.
 func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
-	open, err := all[orderBody](ctx, c, "/open", nil)
+	open, err := all[orderBody](ctx, c, "/open", url.Values{"kind": {"limit"}})
+	if err != nil && !c.bugs.OrdersAlwaysComplete && !c.bugs.OrdersIgnoreLimits {
+		return connector.Book{}, err
+	}
+	stops, err := all[orderBody](ctx, c, "/open", url.Values{"kind": {"stop"}})
 	if err != nil && !c.bugs.OrdersAlwaysComplete {
 		return connector.Book{}, err
 	}
+	open = append(open, stops...)
 	b := connector.Book{Complete: true}
 	for _, o := range open {
+		if c.bugs.OrdersTotalVolume {
+			o.Volume = o.Total
+		}
 		b.Orders = append(b.Orders, connector.PendingOrder{ID: o.ID, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, Volume: o.Volume, Price: *o.Price, SL: o.SL, TP: o.TP, CreatedAt: o.Created, Reference: o.Reference})
 	}
 	return b, nil
@@ -335,9 +379,26 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		f.CoveredFrom = oldest
 	}
 	list, err := all[orderBody](ctx, c, "/history", url.Values{"ref": {ref}})
+	if c.bugs.FindIgnoresOrders {
+		err = nil
+	}
+	if c.bugs.FindSevenDays || c.bugs.FindNoStops {
+		list = slices.DeleteFunc(list, func(o orderBody) bool {
+			return c.bugs.FindSevenDays && time.Since(o.Created) > 7*24*time.Hour || c.bugs.FindNoStops && o.Kind == connector.Stop
+		})
+	}
 	var fills []testkit.Fill
 	if err == nil && !c.bugs.FindOnlyOrders {
 		fills, err = all[testkit.Fill](ctx, c, "/fills", url.Values{"ref": {ref}})
+		if c.bugs.FindSevenDays {
+			fills = slices.DeleteFunc(fills, func(f testkit.Fill) bool { return time.Since(f.Time) > 7*24*time.Hour })
+		}
+		if c.bugs.FindNoStops && len(list) == 0 {
+			fills = nil
+		}
+		if c.bugs.FindFirstFill && len(fills) > 1 {
+			fills = fills[:1]
+		}
 	}
 	if err != nil {
 		if c.bugs.FindSwallowsErrors {
@@ -346,11 +407,22 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		return connector.Found{}, err
 	}
 	if len(list) == 0 && len(fills) > 0 { // forgotten, but it filled
-		list = []orderBody{{ID: fills[0].OrderID, State: connector.StatePartiallyFilled}}
+		// It ended, or the broker would still have it; how much it was for is
+		// not known, and the platform compares the fills with its own order.
+		list = []orderBody{{ID: fills[0].OrderID, State: connector.StateCancelled}}
+		if c.bugs.ForgottenIsFilled {
+			list[0].State = connector.StateFilled
+		}
 	}
 	for _, o := range list {
+		if c.bugs.PartIsStillWorking && o.State == connector.StateCancelled && len(fills) > 0 {
+			o.State = connector.StatePartiallyFilled
+		}
 		found := connector.FoundOrder{ID: o.ID, Reference: ref, State: o.State, Message: o.Reason}
 		for _, x := range fills {
+			if x.OrderID != o.ID {
+				continue
+			}
 			found.Executions = append(found.Executions, connector.Execution{ID: x.ID, Volume: x.Volume, Price: x.Price, Time: x.Time})
 			found.PositionIDs = []string{x.Symbol}
 		}
@@ -366,6 +438,12 @@ func (c *Connector) send(ctx context.Context, o orderBody) connector.Outcome {
 	if err != nil && c.bugs.Retries {
 		_, err = c.call(ctx, http.MethodPost, "/order", nil, o, &id)
 	}
+	if err != nil && c.bugs.SendsAgainLater {
+		go func() {
+			time.Sleep(200 * time.Millisecond)
+			_, _ = c.call(context.WithoutCancel(ctx), http.MethodPost, "/order", nil, o, nil)
+		}()
+	}
 	var no refused
 	switch {
 	case errors.As(err, &no) && (no != refused(testkit.Duplicate) || c.bugs.DuplicateIsRejected):
@@ -378,13 +456,16 @@ func (c *Connector) send(ctx context.Context, o orderBody) connector.Outcome {
 		return connector.Filled(id, []connector.Execution{{ID: "1", Volume: o.Volume, Price: connector.DecimalFromInt(1), Time: time.Now()}}, o.Symbol)
 	}
 	f, err := c.Find(ctx, o.Reference, time.Now().Add(-time.Hour))
+	if err == nil && len(f.Orders) == 0 && c.bugs.SendsAgainUnseen {
+		_, _ = c.call(ctx, http.MethodPost, "/order", nil, o, nil)
+	}
 	if err != nil || len(f.Orders) != 1 {
 		return connector.Uncertain("received; it could not be read back")
 	}
 	switch x := f.Orders[0]; {
-	case x.State == connector.StateFilled, x.State == connector.StatePartiallyFilled && c.bugs.PartialIsFilled:
+	case x.State == connector.StateFilled, len(x.Executions) > 0 && c.bugs.PartialIsFilled:
 		return connector.Filled(x.ID, x.Executions, o.Symbol)
-	case x.State == connector.StatePartiallyFilled:
+	case x.State == connector.StateCancelled && len(x.Executions) > 0:
 		return connector.PartiallyFilled(x.ID, x.Executions, o.Symbol)
 	case x.State == connector.StateRejected:
 		return connector.Rejected(connector.RejectOther, x.Message)
@@ -395,11 +476,23 @@ func (c *Connector) send(ctx context.Context, o orderBody) connector.Outcome {
 
 // Place implements connector.Connector.
 func (c *Connector) Place(ctx context.Context, r connector.OrderRequest) connector.Outcome {
-	o := orderBody{Reference: r.Reference, Symbol: r.Symbol, Side: r.Side, Kind: r.Kind, Volume: r.Volume, Price: r.Price, SL: r.SL, TP: r.TP}
-	if c.bugs.DropsStopLoss {
+	known := slices.Contains([]connector.OrderKind{connector.Market, connector.Limit, connector.Stop}, r.Kind) &&
+		slices.Contains([]connector.TimeInForce{connector.GTC, connector.IOC}, r.TIF)
+	if !known && !c.bugs.SendsAnyKind {
+		return connector.Rejected(connector.RejectOther, "this order type or time in force is not supported")
+	}
+	o := orderBody{Reference: r.Reference, Symbol: r.Symbol, Side: r.Side, Kind: r.Kind, TIF: r.TIF, Volume: r.Volume, Price: r.Price, SL: r.SL, TP: r.TP}
+	if c.bugs.DropsTIF {
+		o.TIF = ""
+	}
+	if c.bugs.DropsStopLoss || c.bugs.StopLossSecond {
 		o.SL = nil
 	}
-	return c.send(ctx, o)
+	out := c.send(ctx, o)
+	if c.bugs.StopLossSecond && r.SL != nil && r.Kind == connector.Market {
+		_, _ = c.call(ctx, http.MethodPost, "/stops", nil, orderBody{Symbol: r.Symbol, SL: r.SL}, nil)
+	}
+	return out
 }
 
 // Close implements connector.Connector.
@@ -427,6 +520,12 @@ func (c *Connector) Cancel(ctx context.Context, r connector.CancelRequest) conne
 
 func (c *Connector) change(ctx context.Context, path string, o orderBody) connector.Outcome {
 	_, err := c.call(ctx, http.MethodPost, path, nil, o, nil)
+	if err != nil && c.bugs.ChangeRetries {
+		_, err = c.call(ctx, http.MethodPost, path, nil, o, nil)
+	}
+	if err != nil && c.bugs.ChangeIsRejected {
+		return connector.Rejected(connector.RejectOther, err.Error())
+	}
 	var no refused
 	if errors.As(err, &no) && no != refused(testkit.NoChange) {
 		return connector.Rejected(connector.RejectOther, err.Error())
@@ -464,10 +563,13 @@ func (c *Connector) Bars(ctx context.Context, symbol string, tf connector.Timefr
 // BalanceOps implements connector.BalanceOpsProvider.
 func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.BalanceOps, error) {
 	moves, err := all[testkit.Movement](ctx, c, "/moves", nil)
-	if err != nil {
+	if err != nil && !c.bugs.OpsIgnoreError {
 		return connector.BalanceOps{}, err
 	}
 	b := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: since}
+	if oldest := time.Now().Add(-kept); since.Before(oldest) && !c.bugs.OpsCoverEverything {
+		b.CoveredFrom = oldest
+	}
 	for _, m := range moves {
 		b.Ops = append(b.Ops, connector.BalanceOp{ID: m.ID, Time: m.Time, Kind: m.Kind, Amount: m.Amount, Currency: "USDT"})
 	}

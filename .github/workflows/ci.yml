@@ -41,7 +41,8 @@ jobs:
         with: {fetch-depth: 0, persist-credentials: false, ref: "${{ github.event.pull_request.head.sha }}"}
       - run: |
           missing=0
-          for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
+          commits=$(git rev-list "$BASE..$HEAD")
+          for c in $commits; do
             by=$(git log -1 --format='%an <%ae>' "$c")
             git log -1 --format='%(trailers:key=Signed-off-by,valueonly)' "$c" | grep -qxF -- "$by" || { echo "$c is not signed off by its author: use git commit -s"; missing=1; }
           done

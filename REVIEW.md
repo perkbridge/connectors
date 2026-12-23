@@ -7,6 +7,8 @@ release holds the list with who did it and the date.
 
 - The rules of [`testkit`](testkit) against the fake broker, and the connector's
   own tests.
+- The contract with the platform (the messages of the worker protocol) is tested
+  in `connector-go`'s own CI. A connector gets it with the version it requires.
 - Format, vet, staticcheck, govulncheck, tests with the race detector, a scan
   for secrets.
 - The platform's own upload check on the packed zip. **It is not published yet:**
@@ -29,7 +31,9 @@ Each reviewer answers every point with the file and line.
 4. **Nothing unasked.** No order, transfer, withdrawal, leverage or setting that
    the platform did not ask for, and no second try of an order.
 5. **Closing.** Every close can only reduce. It works while the session may only
-   close.
+   close. Where the broker takes a deadline with an order, an opening order
+   carries one that ends before the platform's own, taken from the broker's
+   clock, and a close never carries one. The test kit does not check this.
 6. **Secrets.** No login value in an error, a log line or an address.
 7. **Numbers.** Contract size, tick, lot step and currency of three instruments
    are compared with the broker's own page. Write down which and when.
@@ -55,4 +59,5 @@ Each reviewer answers every point with the file and line.
 2. `tools/pack` on two machines gives the same SHA-256.
 3. PerkBridge signs the list that names the version and its SHA-256.
 
-A tag is never moved. A mistake gets a new version.
+A tag is never moved. A mistake gets a new version. The repository must protect
+`*/v*` tags against changes before the first release.

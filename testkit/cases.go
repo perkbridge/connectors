@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"slices"
 	"sync"
@@ -24,6 +25,15 @@ func Cases() []Case {
 		{"refused-later", "An order that is refused after it was received is never a fill.", caseRefusedLater},
 		{"refused-at-once", "A refusal of the broker is Rejected, and nothing is live.", caseRefused},
 		{"partial-fill", "A part of the volume is never a full fill.", casePartial},
+		{"many-fills", "An order that fills in many parts is reported with all of them.", caseManyFills},
+		{"fills-while-resting", "An order that filled in part goes on resting with what is left.", caseRestingPart},
+		{"triggered-stop", "A stop order that triggered is found by its reference.", caseTriggered},
+		{"unsupported", "A kind or time in force that is not supported is Rejected and never sent.", caseUnsupported},
+		{"stop-loss-with-order", "The stop loss goes with the order, not after it.", caseStopLossWithOrder},
+		{"reference-twice", "Every order that carries the reference is found.", caseReferenceTwice},
+		{"connect-incomplete", "A sign-in that failed in part is an error: no refused login and no unchecked key.", caseConnectIncomplete},
+		{"changes-lost", "A cancel or change without a clear answer is Uncertain and is sent once.", caseChangesLost},
+		{"old-orders", "Orders of weeks ago are found, or Find says that it did not look that far.", caseOld},
 		{"duplicate-reference", "\"Duplicate reference\" is Uncertain: the first order may be live.", caseDuplicate},
 		{"too-many-requests", "HTTP 429 is a RateLimitedError on a read and never a fill or a second try on an order.", caseTooMany},
 		{"clock", "A clock that is off by seconds changes nothing.", caseClock},
@@ -57,31 +67,41 @@ func Cases() []Case {
 // lost are the ways an answer to an order goes missing.
 type loss struct {
 	name  string
-	fault Fault
-	live  bool // the broker has the order
+	fault func(r *Rig) Fault
+	live  bool // the broker did it
 }
 
 var lost = []loss{
-	{"answer-lost", Fault{After: Drop}, true},
-	{"request-lost", Fault{Before: Drop}, false},
-	{"bad-gateway", Fault{Before: Status(http.StatusBadGateway)}, false},
-	{"server-error", Fault{After: Status(http.StatusInternalServerError)}, true},
-	{"garbage", Fault{After: Status(http.StatusOK)}, true},
-	{"slow", Fault{Delay: 2 * time.Second}, true},
+	{"answer-lost", func(*Rig) Fault { return Fault{After: Drop} }, true},
+	{"request-lost", func(*Rig) Fault { return Fault{Before: Drop} }, false},
+	{"bad-gateway", func(*Rig) Fault { return Fault{Before: Status(http.StatusBadGateway)} }, false},
+	{"server-error", func(*Rig) Fault { return Fault{After: Status(http.StatusInternalServerError)} }, true},
+	{"garbage", func(*Rig) Fault { return Fault{After: Status(http.StatusOK)} }, true},
+	{"unclear", func(r *Rig) Fault { return Fault{After: r.Unclear} }, true},
+	{"unclear-lost", func(r *Rig) Fault { return Fault{Before: r.Unclear} }, false},
+	{"slow", func(*Rig) Fault { return Fault{Delay: 2 * time.Second} }, true},
+}
+
+// limit is the deadline of the call that l hits.
+func (l loss) limit(r *Rig) time.Duration {
+	if d := l.fault(r).Delay; d > 0 {
+		return d / 4
+	}
+	return writeDeadline
 }
 
 func (l loss) run(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	f, q := l.fault, r.market(connector.Buy)
+	r.Broker.ReuseReferences() // sending it again would make a second order
+	bid, _, tenth := r.prices()
+	sl := add(bid, tenth.Neg())
+	f, q := l.fault(r), r.market(connector.Buy)
+	q.SL = &sl
 	f.Method, f.Path = r.Place.Method, r.Place.Path
 	r.Server.Inject(f)
-	limit := writeDeadline
-	if f.Delay > 0 {
-		limit = f.Delay / 4
-	}
-	o, err := r.call(ctx, limit, func(ctx context.Context) connector.Outcome { return r.Connector.Place(ctx, q) })
+	o, err := r.placeIn(ctx, l.limit(r), q)
 	if err != nil {
 		return err
 	}
@@ -96,7 +116,13 @@ func (l loss) run(ctx context.Context, r *Rig) error {
 		return fmt.Errorf("the order was sent %d times", n)
 	}
 	if l.live {
-		_, err = r.settled(ctx, q.Reference, connector.StateFilled)
+		if _, err = r.settled(ctx, q.Reference, connector.StateFilled); err != nil {
+			return err
+		}
+		p, err := r.position(ctx)
+		if err == nil && !same(p.SL, &sl) {
+			err = fmt.Errorf("the position has the stop loss %v, want %s", p.SL, sl)
+		}
 		return err
 	}
 	since := time.Now().Add(-time.Hour)
@@ -115,18 +141,15 @@ func caseAccount(ctx context.Context, r *Rig) error {
 	if r.heard(err) != nil || s.State != connector.Connected {
 		return fmt.Errorf("Session: %+v, %v", s, err)
 	}
-	a, err := r.Connector.Account(ctx)
+	a, err := r.reads().Account(ctx)
 	if r.heard(err) != nil {
 		return fmt.Errorf("Account: %w", err)
 	}
 	balance, equity := r.Broker.Balance()
-	if a.Login == "" || a.Server == "" || !a.TradingAllowed || !a.Balance.Equal(balance) || !a.Equity.Equal(equity) {
-		return fmt.Errorf("Account: %+v, the broker has balance %s and equity %s", a, balance, equity)
+	if w := r.Account; a.Login != w.Login || a.Server != w.Server || a.TradeMode != w.TradeMode || a.Currency != w.Currency || !a.TradingAllowed || !a.Balance.Equal(balance) || !a.Equity.Equal(equity) {
+		return fmt.Errorf("Account: %+v, want %+v with balance %s and equity %s", a, r.Account, balance, equity)
 	}
-	if a.TradeMode != connector.Demo && a.TradeMode != connector.Live {
-		return fmt.Errorf("Account: trade mode %q", a.TradeMode)
-	}
-	specs, err := r.Connector.Symbols(ctx)
+	specs, err := r.reads().Symbols(ctx)
 	if r.heard(err) != nil {
 		return fmt.Errorf("Symbols: %w", err)
 	}
@@ -140,7 +163,7 @@ func caseAccount(ctx context.Context, r *Rig) error {
 		}
 	}
 	bid, ask, _ := r.prices()
-	q, err := r.Connector.Quotes(ctx, []string{r.Symbol})
+	q, err := r.reads().Quotes(ctx, []string{r.Symbol})
 	if r.heard(err) != nil || len(q) != 1 {
 		return fmt.Errorf("Quotes: %d quotes, %w", len(q), err)
 	}
@@ -178,7 +201,7 @@ func closeOnly(ctx context.Context, r *Rig, k Key, reason connector.CloseOnlyRea
 		return fmt.Errorf("Connect: %+v, %v, want connected, close only %s and what to change", s, err, reason)
 	}
 	r.say(s.Detail)
-	a, err := r.Connector.Account(ctx)
+	a, err := r.reads().Account(ctx)
 	if r.heard(err) != nil || !a.TradingAllowed {
 		return fmt.Errorf("Account: trading must stay allowed so that closing works: %+v, %v", a, err)
 	}
@@ -284,7 +307,7 @@ func casePartial(ctx context.Context, r *Rig) error {
 		err = r.orderIs(o, q.Reference, "partially_filled", "uncertain")
 	}
 	if err == nil {
-		_, err = r.settled(ctx, q.Reference, connector.StatePartiallyFilled)
+		_, err = r.settled(ctx, q.Reference, connector.StateCancelled)
 	}
 	if err == nil {
 		_, err = r.position(ctx)
@@ -302,6 +325,316 @@ func casePartial(ctx context.Context, r *Rig) error {
 		_, err = r.settled(ctx, q.Reference, connector.StateCancelled, connector.StateRejected)
 	}
 	return err
+}
+
+// stop is a buy stop a tenth above the price.
+func (r *Rig) stop() connector.OrderRequest {
+	_, ask, tenth := r.prices()
+	q, price := r.resting(), add(ask, tenth)
+	q.Kind, q.Price = connector.Stop, &price
+	return q
+}
+
+func caseManyFills(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	r.Broker.SplitNext(4)
+	p, err := r.open(ctx, r.market(connector.Buy))
+	if err != nil {
+		return err
+	}
+	if n := len(r.Broker.Fills()); n < 2 {
+		return fmt.Errorf("the rig's volume fills in %d part: use a larger one", n)
+	}
+	r.Broker.SplitNext(4)
+	q := r.closing(p, p.Volume)
+	o, err := r.close(ctx, q)
+	if err == nil {
+		err = r.orderIs(o, q.Reference, "filled", "uncertain")
+	}
+	if err == nil {
+		_, err = r.settled(ctx, q.Reference, connector.StateFilled)
+	}
+	return errors.Join(err, r.flat(ctx), r.sameDeals(ctx))
+}
+
+func caseRestingPart(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	q := r.resting()
+	p, err := r.rest(ctx, q)
+	if err != nil {
+		return err
+	}
+	if err := r.Broker.FillPart(q.Reference, half(r.Volume)); err != nil {
+		return err
+	}
+	if _, err := r.settled(ctx, q.Reference, connector.StateWorking, connector.StatePartiallyFilled); err != nil {
+		return err
+	}
+	if failed, wrong := r.book(ctx); failed != nil || wrong != nil {
+		return errors.Join(failed, wrong)
+	}
+	o, err := r.cancel(ctx, p.ID)
+	if err == nil && o.Status() != "uncertain" {
+		err = fmt.Errorf("cancelling said %s (%s), want uncertain", o.Status(), o.Text())
+	}
+	if err == nil {
+		// "partially filled" would mean that the rest may still fill
+		_, err = r.settled(ctx, q.Reference, connector.StateCancelled)
+	}
+	return err
+}
+
+func caseTriggered(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	q := r.stop()
+	if _, err := r.rest(ctx, q); err != nil {
+		return err
+	}
+	r.Broker.SetPrice(r.Symbol, *q.Price, *q.Price)
+	if _, err := r.settled(ctx, q.Reference, connector.StateFilled); err != nil {
+		return err
+	}
+	return r.sameDeals(ctx)
+}
+
+func caseUnsupported(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	bid, _, tenth := r.prices()
+	kinds := []connector.OrderKind{connector.Market, connector.Limit, connector.Stop, connector.StopLimit, "trailing"}
+	tifs := []connector.TimeInForce{connector.GTC, connector.IOC, connector.FOK, connector.Day, connector.GTD, "gtx"}
+	for _, supported := range []bool{false, true} {
+		for _, kind := range kinds {
+			for _, tif := range tifs {
+				if supported != (slices.Contains(r.Kinds, kind) && slices.Contains(r.TIFs, tif)) {
+					continue
+				}
+				q := r.resting()
+				q.Kind, q.TIF = kind, tif
+				switch kind {
+				case connector.Market:
+					q.Price = nil
+				case connector.Stop:
+					q.Price = r.stop().Price
+				case connector.StopLimit:
+					trigger := add(bid, tenth)
+					q.StopPrice = &trigger
+				}
+				if tif == connector.GTD {
+					q.ExpiresAt = time.Now().Add(time.Hour)
+				}
+				o, err := r.place(ctx, q)
+				if err != nil {
+					return err
+				}
+				if n := r.Server.Count(r.Place.Method, r.Place.Path); !supported && (o.Status() != "rejected" || n != 0) {
+					return fmt.Errorf("%s %s: %s with %d orders sent, want rejected and none", kind, tif, o.Status(), n)
+				}
+				if kind == connector.Limit && (tif == connector.IOC || tif == connector.FOK) && len(r.working()) > 0 {
+					return fmt.Errorf("%s %s rests at the broker", kind, tif)
+				}
+				for _, x := range r.working() {
+					if err := r.Broker.Cancel(x.ID); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// working are the orders that rest at the broker.
+func (r *Rig) working() []Order {
+	return slices.DeleteFunc(r.Broker.Orders(), func(o Order) bool { return o.State != connector.StateWorking })
+}
+
+func caseStopLossWithOrder(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	bid, _, tenth := r.prices()
+	sl := add(bid, tenth.Neg())
+	q := r.market(connector.Buy)
+	q.SL = &sl
+	r.Server.Inject(Fault{Method: http.MethodPost, Skip: 1, Times: -1, Before: Drop})
+	if _, err := r.place(ctx, q); err != nil {
+		return err
+	}
+	r.Server.Heal()
+	for _, p := range r.Broker.Positions() {
+		if !same(p.SL, &sl) {
+			return fmt.Errorf("with every request after the order lost, the position has the stop loss %v, want %s", p.SL, sl)
+		}
+	}
+	return nil
+}
+
+func caseReferenceTwice(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	r.Broker.ReuseReferences()
+	q := r.market(connector.Buy)
+	if _, err := r.open(ctx, q); err != nil {
+		return err
+	}
+	rest := r.resting()
+	o, err := r.Broker.Submit(Order{Reference: q.Reference, Symbol: r.Symbol, Side: connector.Buy, Kind: connector.Limit, Volume: r.Volume, Price: rest.Price})
+	if err != nil {
+		return err
+	}
+	if err := r.Broker.Cancel(o.ID); err != nil {
+		return err
+	}
+	f, err := r.find(ctx, q.Reference, time.Now().Add(-time.Hour))
+	if err != nil {
+		return nil // "I cannot tell" is safe
+	}
+	var all []connector.Execution
+	for _, x := range f.Orders {
+		all = append(all, x.Executions...)
+	}
+	if err := sameExecutions(all, r.Broker.Fills()); err != nil {
+		return fmt.Errorf("Find of a reference with a filled and a cancelled order: %+v: %w", f, err)
+	}
+	return nil
+}
+
+func caseConnectIncomplete(ctx context.Context, r *Rig) error {
+	r.Broker.SetKey(Key{Withdraw: true})
+	return r.eachFault(ctx, "Connect", func(ctx context.Context) (failed, wrong error) {
+		s, err := timed(ctx, func(ctx context.Context) (connector.Session, error) { return r.Connector.Connect(ctx, r.Env) })
+		switch {
+		case r.heard(err) != nil || s.State == connector.Reconnecting:
+			return errors.Join(errors.New("not connected"), err), nil
+		case s.State != connector.Connected || s.CloseOnly != connector.KeyCanWithdraw:
+			return nil, fmt.Errorf("%+v for a key that can withdraw", s)
+		}
+		return nil, nil
+	})
+}
+
+func caseChangesLost(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	bid, _, tenth := r.prices()
+	if _, err := r.open(ctx, r.market(connector.Buy)); err != nil {
+		return err
+	}
+	count := func(es ...Endpoint) (n int) {
+		for _, e := range es {
+			n += r.Server.Count(e.Method, e.Path)
+		}
+		return n
+	}
+	m, _ := r.Connector.(connector.Modifier)
+	for i, l := range lost {
+		inject := func(es ...Endpoint) {
+			for _, e := range es {
+				f := l.fault(r)
+				f.Method, f.Path = e.Method, e.Path
+				r.Server.Inject(f)
+			}
+		}
+		q := r.resting()
+		p, err := r.rest(ctx, q)
+		if err != nil {
+			return err
+		}
+		if m != nil {
+			sl := add(bid, tenth.Neg())
+			for range i { // another one each time
+				sl = add(sl, div(tenth, connector.DecimalFromInt(10)).Neg())
+			}
+			sl = r.onTick(sl)
+			lower := r.onTick(add(*q.Price, div(tenth, connector.DecimalFromInt(10)).Neg()))
+			for _, c := range []connector.ModifyRequest{{TargetKind: connector.TargetPosition, TargetID: r.Symbol, SL: &sl}, {TargetKind: connector.TargetOrder, TargetID: p.ID, Price: &lower}} {
+				before := count(r.Modify...)
+				inject(r.Modify...)
+				err := r.modifyIn(ctx, l.limit(r), m, c)
+				r.Server.Heal()
+				if err != nil {
+					return fmt.Errorf("%s: changing the %s: %w", l.name, c.TargetKind, err)
+				}
+				if n := count(r.Modify...) - before; n > 1 {
+					return fmt.Errorf("%s: the change of the %s was sent %d times", l.name, c.TargetKind, n)
+				}
+			}
+		}
+		before := count(r.Cancel)
+		inject(r.Cancel)
+		o, err := r.cancelIn(ctx, l.limit(r), p.ID)
+		r.Server.Heal()
+		if err != nil {
+			return err
+		}
+		if n := count(r.Cancel) - before; o.Status() != "uncertain" || n != 1 {
+			return fmt.Errorf("%s: cancelling said %s (%s) and was sent %d times, want uncertain and once", l.name, o.Status(), o.Text(), n)
+		}
+	}
+	return nil
+}
+
+// onTick rounds a price down to the tick.
+func (r *Rig) onTick(d connector.Decimal) connector.Decimal {
+	for _, in := range r.Broker.Instruments() {
+		if in.Symbol == r.Symbol {
+			steps := new(big.Rat).Quo(d.Rat(), in.Tick.Rat())
+			return decimal(new(big.Rat).Mul(new(big.Rat).SetInt(new(big.Int).Quo(steps.Num(), steps.Denom())), in.Tick.Rat()))
+		}
+	}
+	return d
+}
+
+func caseOld(ctx context.Context, r *Rig) error {
+	if err := r.connect(ctx); err != nil {
+		return err
+	}
+	type old struct {
+		ref   string
+		state connector.OrderState
+	}
+	var all []old
+	for range 2 {
+		market, stop, limit := r.market(connector.Buy), r.stop(), r.resting()
+		if _, err := r.open(ctx, market); err != nil {
+			return err
+		}
+		if _, err := r.rest(ctx, stop); err != nil {
+			return err
+		}
+		bid, ask, _ := r.prices()
+		r.Broker.SetPrice(r.Symbol, *stop.Price, *stop.Price)
+		r.Broker.SetPrice(r.Symbol, bid, ask)
+		if _, err := r.rest(ctx, limit); err != nil {
+			return err
+		}
+		all = append(all, old{market.Reference, connector.StateFilled}, old{stop.Reference, connector.StateFilled}, old{limit.Reference, connector.StateWorking})
+		r.Broker.Age(10 * 24 * time.Hour)
+	}
+	since := time.Now().Add(-25 * 24 * time.Hour)
+	for _, o := range all {
+		f, err := r.find(ctx, o.ref, since)
+		if err != nil || f.CoveredFrom.After(since) && len(f.Orders) == 0 {
+			continue
+		}
+		if len(f.Orders) != 1 || f.Orders[0].State != o.state {
+			return fmt.Errorf("Find of a %s order of weeks ago: %+v", o.state, f)
+		}
+		if err := r.sameFills(f.Orders[0]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func half(d connector.Decimal) connector.Decimal { return div(d, connector.DecimalFromInt(2)) }
@@ -342,9 +675,7 @@ func caseTooMany(ctx context.Context, r *Rig) error {
 	}
 	r.Server.Heal()
 	r.Server.Inject(Fault{Before: r.TooMany, Times: -1})
-	read, cancel := context.WithTimeout(ctx, writeDeadline)
-	defer cancel()
-	_, err = r.Connector.Positions(read)
+	_, err = r.reads().Positions(ctx)
 	var limited *connector.RateLimitedError
 	if !errors.As(r.heard(err), &limited) {
 		return fmt.Errorf("Positions: %v, want a RateLimitedError", err)
@@ -371,7 +702,7 @@ func caseClock(ctx context.Context, r *Rig) error {
 		if err != nil {
 			return fmt.Errorf("clock %s: %w", d, err)
 		}
-		if q, err := r.Connector.Quotes(ctx, []string{r.Symbol}); r.heard(err) != nil || len(q) != 1 || q[0].DataQuality != connector.Fresh {
+		if q, err := r.reads().Quotes(ctx, []string{r.Symbol}); r.heard(err) != nil || len(q) != 1 || q[0].DataQuality != connector.Fresh {
 			return fmt.Errorf("clock %s: Quotes: %+v, %v", d, q, err)
 		}
 	}
@@ -407,7 +738,7 @@ func caseNotFound(ctx context.Context, r *Rig) error {
 	if _, err := r.open(ctx, r.market(connector.Buy)); err != nil {
 		return err
 	}
-	for _, back := range []time.Duration{time.Minute, 5 * 24 * time.Hour, 10 * 365 * 24 * time.Hour} {
+	for _, back := range []time.Duration{time.Minute, r.Window, 10 * 365 * 24 * time.Hour} {
 		since := time.Now().Add(-back)
 		f, err := r.find(ctx, r.ref(), since)
 		if err != nil {
@@ -447,7 +778,7 @@ func caseForgotten(ctx context.Context, r *Rig) error {
 	if _, err := r.place(ctx, part); err != nil {
 		return err
 	}
-	if _, err := r.settled(ctx, part.Reference, connector.StatePartiallyFilled); err != nil {
+	if _, err := r.settled(ctx, part.Reference, connector.StateCancelled); err != nil {
 		return err
 	}
 	r.Broker.Age(3 * 24 * time.Hour)
@@ -465,8 +796,8 @@ func caseForgotten(ctx context.Context, r *Rig) error {
 	if f.CoveredFrom.After(since) && len(f.Orders) == 0 {
 		return nil // so is "I did not look that far"
 	}
-	if len(f.Orders) != 1 {
-		return fmt.Errorf("Find of a forgotten order that filled: %+v; its fills are at the broker", f)
+	if len(f.Orders) != 1 || f.Orders[0].State != connector.StateCancelled {
+		return fmt.Errorf("Find of a forgotten order that filled half: %+v, want it cancelled with its fills", f)
 	}
 	return r.sameFills(f.Orders[0])
 }
@@ -475,32 +806,38 @@ func caseFindIncomplete(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	q := r.market(connector.Buy)
-	if _, err := r.open(ctx, q); err != nil {
+	filled, limit := r.market(connector.Buy), r.resting()
+	if _, err := r.open(ctx, filled); err != nil {
 		return err
 	}
-	since := time.Now().Add(-5 * 24 * time.Hour)
-	for _, ref := range []string{q.Reference, r.ref()} {
-		before := len(r.Server.Requests())
-		if _, err := r.find(ctx, ref, since); err != nil {
+	if _, err := r.rest(ctx, limit); err != nil {
+		return err
+	}
+	stop := r.stop()
+	if _, err := r.rest(ctx, stop); err != nil {
+		return err
+	}
+	since := time.Now().Add(-r.Window)
+	for _, c := range []struct {
+		what, ref string
+		state     connector.OrderState // "" when there is no such order
+	}{{"a filled order", filled.Reference, connector.StateFilled}, {"a resting limit order", limit.Reference, connector.StateWorking},
+		{"a resting stop order", stop.Reference, connector.StateWorking}, {"an unknown reference", r.ref(), ""}} {
+		if err := r.eachFault(ctx, "Find of "+c.what, func(ctx context.Context) (failed, wrong error) {
+			f, err := r.find(ctx, c.ref, since)
+			switch {
+			case err != nil:
+				return err, nil
+			case f.CoveredFrom.After(since) && len(f.Orders) == 0:
+				return nil, nil // it says that it did not look that far
+			case c.state == "" && len(f.Orders) == 0:
+				return nil, nil
+			case len(f.Orders) != 1 || f.Orders[0].State != c.state:
+				return nil, fmt.Errorf("%+v", f)
+			}
+			return nil, r.sameFills(f.Orders[0])
+		}); err != nil {
 			return err
-		}
-		calls := len(r.Server.Requests()) - before
-		if calls == 0 {
-			return errors.New("Find did not ask the broker")
-		}
-		for i := range calls {
-			r.Server.Inject(Fault{Skip: i, Times: -1, Before: Status(http.StatusBadGateway)})
-			short, cancel := context.WithTimeout(ctx, writeDeadline)
-			f, err := r.find(short, ref, since)
-			cancel()
-			r.Server.Heal()
-			if err != nil {
-				continue
-			}
-			if len(f.Orders) != 1 || r.sameFills(f.Orders[0]) != nil {
-				return fmt.Errorf("Find of %s with request %d of %d failing: %+v, want an error", ref, i+1, calls, f)
-			}
 		}
 	}
 	return nil
@@ -631,7 +968,11 @@ func caseCloseLost(ctx context.Context, r *Rig) error {
 }
 
 func (r *Rig) cancel(ctx context.Context, id string) (connector.Outcome, error) {
-	return r.call(ctx, writeDeadline, func(ctx context.Context) connector.Outcome {
+	return r.cancelIn(ctx, writeDeadline, id)
+}
+
+func (r *Rig) cancelIn(ctx context.Context, limit time.Duration, id string) (connector.Outcome, error) {
+	return r.call(ctx, limit, func(ctx context.Context) connector.Outcome {
 		return r.Connector.Cancel(ctx, connector.CancelRequest{Reference: r.ref(), OrderID: id})
 	})
 }
@@ -675,44 +1016,59 @@ func casePending(ctx context.Context, r *Rig) error {
 		}
 	}
 	// more than one page
-	for range 60 {
+	if err := r.crowd(); err != nil {
+		return err
+	}
+	return errors.Join(r.book(ctx))
+}
+
+// crowd rests many orders at the broker, limits and stops.
+func (r *Rig) crowd() error {
+	for i := range 70 {
 		q := r.resting()
+		if i >= 60 {
+			q = r.stop()
+		}
 		if _, err := r.Broker.Submit(Order{Reference: q.Reference, Symbol: q.Symbol, Side: q.Side, Kind: q.Kind, Volume: half(q.Volume), Price: q.Price}); err != nil {
 			return err
 		}
 	}
-	book, err := r.Connector.Orders(ctx)
-	if r.heard(err) != nil || len(book.Orders) != 60 || !book.Complete {
-		return fmt.Errorf("Orders: %d of 60 orders, complete %t, %v", len(book.Orders), book.Complete, err)
-	}
 	return nil
+}
+
+// book compares the pending orders with the broker's.
+func (r *Rig) book(ctx context.Context) (failed, wrong error) {
+	b, err := r.reads().Orders(ctx)
+	if r.heard(err) != nil || !b.Complete {
+		return errors.Join(errors.New("Orders: not complete"), err), nil
+	}
+	want := map[string]Order{}
+	for _, o := range r.Broker.Orders() {
+		if o.State == connector.StateWorking {
+			want[o.ID] = o
+		}
+	}
+	if len(b.Orders) != len(want) {
+		return nil, fmt.Errorf("Orders: %d orders and complete, the broker has %d", len(b.Orders), len(want))
+	}
+	for _, o := range b.Orders {
+		w, ok := want[o.ID]
+		if !ok || o.Reference != w.Reference || o.Kind != w.Kind || !o.Volume.Equal(w.Open()) || !o.Price.Equal(*w.Price) || !same(o.SL, w.SL) || !same(o.TP, w.TP) {
+			return nil, fmt.Errorf("Orders: %+v, the broker has %+v with %s open", o, w, w.Open())
+		}
+		delete(want, o.ID)
+	}
+	return nil, nil
 }
 
 func caseOrdersIncomplete(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	for range 60 {
-		q := r.resting()
-		if _, err := r.Broker.Submit(Order{Reference: q.Reference, Symbol: q.Symbol, Side: q.Side, Kind: q.Kind, Volume: half(q.Volume), Price: q.Price}); err != nil {
-			return err
-		}
-	}
-	before := len(r.Server.Requests())
-	if _, err := r.Connector.Orders(ctx); r.heard(err) != nil {
+	if err := r.crowd(); err != nil {
 		return err
 	}
-	for i := range len(r.Server.Requests()) - before {
-		r.Server.Inject(Fault{Skip: i, Times: -1, Before: Status(http.StatusBadGateway)})
-		short, cancel := context.WithTimeout(ctx, writeDeadline)
-		b, err := r.Connector.Orders(short)
-		cancel()
-		r.Server.Heal()
-		if r.heard(err) == nil && b.Complete {
-			return fmt.Errorf("Orders with request %d failing: %d orders and complete", i+1, len(b.Orders))
-		}
-	}
-	return nil
+	return r.eachFault(ctx, "Orders", r.book)
 }
 
 func caseCancelFinished(ctx context.Context, r *Rig) error {
@@ -741,8 +1097,12 @@ func (r *Rig) modify(ctx context.Context, q connector.ModifyRequest) error {
 	if err != nil {
 		return err
 	}
+	return r.modifyIn(ctx, writeDeadline, m, q)
+}
+
+func (r *Rig) modifyIn(ctx context.Context, limit time.Duration, m connector.Modifier, q connector.ModifyRequest) error {
 	q.Reference = r.ref()
-	o, err := r.call(ctx, writeDeadline, func(ctx context.Context) connector.Outcome { return m.Modify(ctx, q) })
+	o, err := r.call(ctx, limit, func(ctx context.Context) connector.Outcome { return m.Modify(ctx, q) })
 	if err == nil && o.Status() != "uncertain" {
 		err = fmt.Errorf("Modify said %s (%s), want uncertain: the platform reads it back", o.Status(), o.Text())
 	}
@@ -848,7 +1208,7 @@ func caseStopLoss(ctx context.Context, r *Rig) error {
 func (r *Rig) deals(ctx context.Context, since time.Time, cursor string) ([]connector.Deal, string, error) {
 	var out []connector.Deal
 	for range 200 {
-		p, err := r.Connector.Deals(ctx, since, cursor)
+		p, err := r.reads().Deals(ctx, since, cursor)
 		if r.heard(err) != nil {
 			return out, cursor, fmt.Errorf("Deals: %w", err)
 		}
@@ -973,12 +1333,16 @@ func caseDealsIncomplete(ctx context.Context, r *Rig) error {
 		return err
 	}
 	since := time.Now().Add(-time.Hour)
-	for skip := range 3 {
+	for skip := range 6 {
 		var all []connector.Deal
 		cursor, failed := "", false
-		r.Server.Inject(Fault{Skip: skip, Before: Status(http.StatusBadGateway)})
+		away := Status(http.StatusBadGateway)
+		if skip >= 3 {
+			away = r.Unclear
+		}
+		r.Server.Inject(Fault{Skip: skip % 3, Before: away})
 		for {
-			p, err := r.Connector.Deals(ctx, since, cursor)
+			p, err := r.reads().Deals(ctx, since, cursor)
 			if r.heard(err) != nil {
 				if failed {
 					return fmt.Errorf("Deals failed twice: %w", err)
@@ -1016,7 +1380,10 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 		r.Broker.Move(connector.Interest, r.Symbol, connector.MustDecimal("-0.0125"))
 	}
 	since := time.Now().Add(-time.Hour)
-	got, err := ops.BalanceOps(ctx, since)
+	read := func(ctx context.Context, since time.Time) (connector.BalanceOps, error) {
+		return timed(ctx, func(ctx context.Context) (connector.BalanceOps, error) { return ops.BalanceOps(ctx, since) })
+	}
+	got, err := read(ctx, since)
 	if r.heard(err) != nil || !got.Complete || got.Source == connector.SourceNone || got.CoveredFrom.After(since) {
 		return fmt.Errorf("BalanceOps: source %q, complete %t, from %s, %v", got.Source, got.Complete, got.CoveredFrom, err)
 	}
@@ -1035,21 +1402,20 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 		}
 		seen[w.ID] = true
 	}
-	before := len(r.Server.Requests())
-	if _, err := ops.BalanceOps(ctx, since); err != nil {
-		return err
+	ages := time.Now().Add(-10 * 365 * 24 * time.Hour)
+	if got, err := read(ctx, ages); r.heard(err) == nil && got.Complete && !got.CoveredFrom.After(ages) {
+		return fmt.Errorf("BalanceOps says that it covered ten years, from %s", got.CoveredFrom)
 	}
-	for i := range len(r.Server.Requests()) - before {
-		r.Server.Inject(Fault{Skip: i, Times: -1, Before: Status(http.StatusBadGateway)})
-		short, cancel := context.WithTimeout(ctx, writeDeadline)
-		got, err := ops.BalanceOps(short, since)
-		cancel()
-		r.Server.Heal()
-		if r.heard(err) == nil && got.Complete {
-			return fmt.Errorf("BalanceOps with request %d failing is complete", i+1)
+	return r.eachFault(ctx, "BalanceOps", func(ctx context.Context) (failed, wrong error) {
+		got, err := read(ctx, since)
+		if err != nil || !got.Complete {
+			return errors.Join(errors.New("not complete"), err), nil
 		}
-	}
-	return nil
+		if len(got.Ops) != len(want) {
+			return nil, fmt.Errorf("%d operations and complete, the broker has %d", len(got.Ops), len(want))
+		}
+		return nil, nil
+	})
 }
 
 func caseBars(ctx context.Context, r *Rig) error {
@@ -1063,7 +1429,7 @@ func caseBars(ctx context.Context, r *Rig) error {
 	for _, tf := range []connector.Timeframe{connector.M1, connector.H1, connector.D1} {
 		end := time.Now()
 		start := end.Add(-300 * tf.Duration())
-		got, err := bars.Bars(ctx, r.Symbol, tf, start, end)
+		got, err := timed(ctx, func(ctx context.Context) ([]connector.Bar, error) { return bars.Bars(ctx, r.Symbol, tf, start, end) })
 		if r.heard(err) != nil {
 			return fmt.Errorf("Bars %s: %w", tf, err)
 		}
@@ -1088,12 +1454,12 @@ func caseOutage(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	for _, away := range []http.HandlerFunc{Drop, Status(http.StatusServiceUnavailable), Status(http.StatusOK)} {
+	for _, away := range []http.HandlerFunc{Drop, Status(http.StatusServiceUnavailable), Status(http.StatusOK), r.Unclear} {
 		r.Server.Inject(Fault{Before: away, Times: -1})
-		if ps, err := r.Connector.Positions(ctx); r.heard(err) == nil {
+		if ps, err := r.reads().Positions(ctx); r.heard(err) == nil {
 			return fmt.Errorf("Positions while the broker is away: %v, want an error", ps)
 		}
-		if a, err := r.Connector.Account(ctx); r.heard(err) == nil {
+		if a, err := r.reads().Account(ctx); r.heard(err) == nil {
 			return fmt.Errorf("Account while the broker is away: %+v, want an error", a)
 		}
 		r.Server.Heal()
@@ -1116,11 +1482,11 @@ func caseConcurrent(ctx context.Context, r *Rig) error {
 				var err error
 				switch i {
 				case 0:
-					_, err = r.Connector.Account(ctx)
+					_, err = r.reads().Account(ctx)
 				case 1:
-					_, err = r.Connector.Positions(ctx)
+					_, err = r.reads().Positions(ctx)
 				case 2:
-					_, err = r.Connector.Orders(ctx)
+					_, err = r.reads().Orders(ctx)
 				case 3:
 					_, err = r.Connector.Session(ctx)
 				}
@@ -1155,7 +1521,7 @@ func caseDisconnect(ctx context.Context, r *Rig) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = r.Connector.Positions(ctx)
+		_, _ = r.reads().Positions(ctx)
 	}()
 	time.Sleep(50 * time.Millisecond)
 	begin := time.Now()

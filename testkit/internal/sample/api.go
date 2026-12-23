@@ -14,8 +14,10 @@ import (
 	"github.com/perkbridge/connectors/testkit"
 )
 
-// Host is where the sample broker lives, Secret the login it accepts.
+// Host is where the sample broker lives, Login its account and Secret the key
+// it accepts.
 const (
+	Login  = "1"
 	Host   = "api.sample.example"
 	Secret = "sample-secret-value"
 	page   = 50
@@ -29,24 +31,25 @@ type envelope struct {
 }
 
 type orderBody struct {
-	ID        string               `json:"id,omitempty"`
-	Reference string               `json:"ref,omitempty"`
-	Symbol    string               `json:"symbol,omitempty"`
-	Side      connector.Side       `json:"side,omitempty"`
-	Kind      connector.OrderKind  `json:"kind,omitempty"`
-	Volume    connector.Decimal    `json:"volume"`
-	Price     *connector.Decimal   `json:"price,omitempty"`
-	SL        *connector.Decimal   `json:"sl,omitempty"`
-	TP        *connector.Decimal   `json:"tp,omitempty"`
-	Reduce    bool                 `json:"reduce,omitempty"`
-	State     connector.OrderState `json:"state,omitempty"`
-	Reason    string               `json:"reason,omitempty"`
-	Created   time.Time            `json:"created,omitzero"`
+	ID        string                `json:"id,omitempty"`
+	Reference string                `json:"ref,omitempty"`
+	Symbol    string                `json:"symbol,omitempty"`
+	Side      connector.Side        `json:"side,omitempty"`
+	Kind      connector.OrderKind   `json:"kind,omitempty"`
+	TIF       connector.TimeInForce `json:"tif,omitempty"`
+	Volume    connector.Decimal     `json:"volume"` // of an open order: what is still open
+	Total     connector.Decimal     `json:"total"`
+	Price     *connector.Decimal    `json:"price,omitempty"`
+	SL        *connector.Decimal    `json:"sl,omitempty"`
+	TP        *connector.Decimal    `json:"tp,omitempty"`
+	Reduce    bool                  `json:"reduce,omitempty"`
+	State     connector.OrderState  `json:"state,omitempty"`
+	Reason    string                `json:"reason,omitempty"`
+	Created   time.Time             `json:"created,omitzero"`
 }
 
 type accountBody struct {
 	Balance, Equity connector.Decimal
-	Withdraw, Hedge bool
 	Time            time.Time
 }
 
@@ -78,9 +81,9 @@ func API(b *testkit.Broker) http.Handler {
 	mux.HandleFunc("GET /time", func(w http.ResponseWriter, _ *http.Request) { answer(w, b.Now(), nil) })
 	handle("GET /account", func(url.Values, orderBody) (any, error) {
 		balance, equity := b.Balance()
-		k := b.Key()
-		return accountBody{balance, equity, k.Withdraw, k.Hedge, b.Now()}, nil
+		return accountBody{balance, equity, b.Now()}, nil
 	})
+	handle("GET /key", func(url.Values, orderBody) (any, error) { return b.Key(), nil })
 	handle("GET /instruments", func(url.Values, orderBody) (any, error) { return b.Instruments(), nil })
 	handle("GET /positions", func(url.Values, orderBody) (any, error) { return b.Positions(), nil })
 	handle("GET /bars", func(q url.Values, _ orderBody) (any, error) {
@@ -89,7 +92,9 @@ func API(b *testkit.Broker) http.Handler {
 		return b.Bars(q.Get("symbol"), connector.Timeframe(q.Get("tf")), time.UnixMilli(from), time.UnixMilli(to)), nil
 	})
 	handle("GET /open", func(q url.Values, _ orderBody) (any, error) {
-		return paged(q, orders(b, func(o testkit.Order) bool { return o.State == connector.StateWorking })), nil
+		return paged(q, orders(b, func(o testkit.Order) bool {
+			return o.State == connector.StateWorking && string(o.Kind) == q.Get("kind")
+		})), nil
 	})
 	handle("GET /history", func(q url.Values, _ orderBody) (any, error) {
 		return paged(q, orders(b, func(o testkit.Order) bool { return o.Reference == q.Get("ref") })), nil
@@ -106,7 +111,7 @@ func API(b *testkit.Broker) http.Handler {
 	})
 	handle("GET /moves", func(q url.Values, _ orderBody) (any, error) { return paged(q, b.Movements()), nil })
 	handle("POST /order", func(_ url.Values, o orderBody) (any, error) {
-		n, err := b.Submit(testkit.Order{Reference: o.Reference, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, Volume: o.Volume, Price: o.Price, SL: o.SL, TP: o.TP, ReduceOnly: o.Reduce})
+		n, err := b.Submit(testkit.Order{Reference: o.Reference, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, TIF: o.TIF, Volume: o.Volume, Price: o.Price, SL: o.SL, TP: o.TP, ReduceOnly: o.Reduce})
 		return n.ID, err
 	})
 	handle("POST /cancel", func(_ url.Values, o orderBody) (any, error) { return nil, b.Cancel(o.ID) })
@@ -119,6 +124,12 @@ func API(b *testkit.Broker) http.Handler {
 	return mux
 }
 
+// Unclear is what the sample broker says when it does not know what became of
+// a request.
+func Unclear(w http.ResponseWriter, _ *http.Request) { answer(w, nil, unclear) }
+
+const unclear = testkit.Refusal("server timeout, the result is not known")
+
 // TooMany is the sample broker's answer to too many requests.
 func TooMany(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Retry-After", "2")
@@ -129,7 +140,7 @@ func orders(b *testkit.Broker, keep func(testkit.Order) bool) []orderBody {
 	var out []orderBody
 	for _, o := range b.Orders() {
 		if keep(o) {
-			out = append(out, orderBody{ID: o.ID, Reference: o.Reference, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, Volume: o.Volume, Price: o.Price, SL: o.SL, TP: o.TP, State: o.State, Reason: o.Reason, Created: o.Created})
+			out = append(out, orderBody{ID: o.ID, Reference: o.Reference, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, TIF: o.TIF, Volume: o.Open(), Total: o.Volume, Price: o.Price, SL: o.SL, TP: o.TP, State: o.State, Reason: o.Reason, Created: o.Created})
 		}
 	}
 	return out

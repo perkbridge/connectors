@@ -1,8 +1,9 @@
 # Security
 
 A mistake in a connector can cost money, so please tell us in private first:
-open **Security > Report a vulnerability** in this repository. Do not open a
-public issue, and never send a broker key.
+open **Security > Report a vulnerability** in this repository. If that button is
+not there, open an issue that says only that you have a security report, without
+any detail, and we give you a private way. Never send a broker key.
 
 Report anything that could
 

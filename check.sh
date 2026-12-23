@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 export GOTOOLCHAIN=go1.27.5 GOFLAGS=-mod=readonly
 modules=("$@")
 [ $# -gt 0 ] || mapfile -t modules < <(git ls-files -co --exclude-standard '*go.mod' | xargs -n1 dirname)
+[ ${#modules[@]} -gt 0 ] || { echo "no module found"; exit 1; }
 for m in "${modules[@]}"; do
   echo "== $m"
   (

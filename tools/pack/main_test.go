@@ -105,6 +105,7 @@ func TestPackRefuses(t *testing.T) {
 		"another module":    {map[string]string{"acme/go.mod": "module example.com/x\n"}, "the module must be"},
 		"replace":           {map[string]string{"acme/go.mod": "module github.com/perkbridge/connectors/acme\nreplace a => ../b\n"}, "refuses replace"},
 		"workspace":         {map[string]string{"acme/go.work": "go 1.27\n"}, "does not belong"},
+		"login file":        {map[string]string{"acme/.env.local": "x"}, "does not belong"},
 		"compiled":          {map[string]string{"acme/x.syso": "x"}, "does not belong"},
 		"no change listed":  {map[string]string{"acme/CHANGELOG.md": "## 0.9.0\n"}, "no heading"},
 		"different license": {map[string]string{"acme/LICENSE": "other\n"}, "LICENSE differs"},
@@ -117,6 +118,9 @@ func TestPackRefuses(t *testing.T) {
 		})
 	}
 	dir := repo(t, nil)
+	if r, err := run(dir, "acme", "1.0.0", "HEAD", t.TempDir()); err != nil || !strings.Contains(r.file, "-trial-") {
+		t.Errorf("a trial must not look like a release: %+v, %v", r, err)
+	}
 	if err := os.Symlink("/etc/passwd", filepath.Join(dir, "acme/link")); err != nil {
 		t.Fatal(err)
 	}

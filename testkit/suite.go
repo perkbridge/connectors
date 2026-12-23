@@ -30,10 +30,22 @@ type Rig struct {
 	Symbol    string
 	// Volume is an even multiple of the smallest volume, so that half of it trades.
 	Volume connector.Decimal
-	// Place takes new orders and closes.
-	Place Endpoint
+	// Account is what Account must say; the numbers are the broker's.
+	Account connector.Account
+	// Place takes new orders and closes, Cancel cancels, and Modify are all that
+	// change an order or a position's stops.
+	Place, Cancel Endpoint
+	Modify        []Endpoint
+	// Kinds and TIFs are what the manifest offers.
+	Kinds []connector.OrderKind
+	TIFs  []connector.TimeInForce
+	// Window is the manifest's history_search.window_days: Find reaches that far.
+	Window time.Duration
 	// TooMany is the broker's own "too many requests" answer.
 	TooMany http.HandlerFunc
+	// Unclear is the broker's own answer that says it does not know what became
+	// of a request, such as "server timeout" inside an HTTP 200.
+	Unclear http.HandlerFunc
 	// BadLogin is the login that the broker refuses.
 	BadLogin connector.Credentials
 	// Hosts and Allowed are everything the connector may ask for.
@@ -45,6 +57,7 @@ type Rig struct {
 	mu    sync.Mutex
 	texts []string
 	refs  int
+	sends int // calls of Place and Close
 }
 
 // Case is one rule. Run returns what is wrong.
@@ -72,9 +85,15 @@ func Run(t *testing.T, build func(testing.TB) *Rig) {
 // Check runs one case and the rules that hold in all of them: only the
 // allowed addresses are used, and no text holds a secret.
 func (r *Rig) Check(ctx context.Context, c Case) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	err := c.Run(ctx, r)
+	if r.sends > 0 {
+		time.Sleep(400 * time.Millisecond) // for one that is sent again behind our back
+	}
+	if n := r.Server.Count(r.Place.Method, r.Place.Path); n > r.sends {
+		err = errors.Join(err, fmt.Errorf("%d orders were sent for %d calls", n, r.sends))
+	}
 	if e := r.Connector.Disconnect(ctx); e != nil {
 		err = errors.Join(err, fmt.Errorf("Disconnect: %w", e))
 	}
@@ -82,6 +101,7 @@ func (r *Rig) Check(ctx context.Context, c Case) error {
 		if !slices.Contains(r.Hosts, q.Host) || !slices.Contains(r.Allowed, Endpoint{q.Method, q.Path}) {
 			err = errors.Join(err, fmt.Errorf("a request that is not allowed: %s %s%s", q.Method, q.Host, q.Path))
 		}
+		r.texts = append(r.texts, q.Query)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -152,8 +172,77 @@ func (r *Rig) resting() connector.OrderRequest {
 	return connector.OrderRequest{Reference: r.ref(), Symbol: r.Symbol, Side: connector.Buy, Kind: connector.Limit, Volume: r.Volume, Price: &price, TIF: connector.GTC}
 }
 
-// writeDeadline is what the cases give an order call; the platform's is longer.
-const writeDeadline = 3 * time.Second
+// The deadlines that the cases give; the platform's are longer.
+const (
+	writeDeadline = 3 * time.Second
+	readDeadline  = 2 * time.Second
+)
+
+// deadlines gives every read its deadline, as the platform does.
+type deadlines struct{ connector.Connector }
+
+func timed[T any](ctx context.Context, f func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(ctx, readDeadline)
+	defer cancel()
+	return f(ctx)
+}
+
+func (d deadlines) Account(ctx context.Context) (connector.Account, error) {
+	return timed(ctx, d.Connector.Account)
+}
+
+func (d deadlines) Symbols(ctx context.Context) ([]connector.SymbolSpec, error) {
+	return timed(ctx, d.Connector.Symbols)
+}
+
+func (d deadlines) Positions(ctx context.Context) ([]connector.Position, error) {
+	return timed(ctx, d.Connector.Positions)
+}
+
+func (d deadlines) Orders(ctx context.Context) (connector.Book, error) {
+	return timed(ctx, d.Connector.Orders)
+}
+
+func (d deadlines) Quotes(ctx context.Context, symbols []string) ([]connector.Quote, error) {
+	return timed(ctx, func(ctx context.Context) ([]connector.Quote, error) { return d.Connector.Quotes(ctx, symbols) })
+}
+
+func (d deadlines) Deals(ctx context.Context, since time.Time, cursor string) (connector.DealPage, error) {
+	return timed(ctx, func(ctx context.Context) (connector.DealPage, error) { return d.Connector.Deals(ctx, since, cursor) })
+}
+
+func (d deadlines) Find(ctx context.Context, ref string, since time.Time) (connector.Found, error) {
+	return timed(ctx, func(ctx context.Context) (connector.Found, error) { return d.Connector.Find(ctx, ref, since) })
+}
+
+// reads is the connector with deadlines on its reads.
+func (r *Rig) reads() deadlines { return deadlines{r.Connector} }
+
+// eachFault runs a read, then again with each of its requests failing: alone,
+// and with all that follow. read returns whether the connector answered with an
+// error, and what is wrong with an answer that it gave as good.
+func (r *Rig) eachFault(ctx context.Context, what string, read func(context.Context) (failed, wrong error)) error {
+	before := len(r.Server.Requests())
+	if failed, wrong := read(ctx); failed != nil || wrong != nil {
+		return fmt.Errorf("%s: %w", what, errors.Join(failed, wrong))
+	}
+	calls := len(r.Server.Requests()) - before
+	if calls == 0 {
+		return fmt.Errorf("%s did not ask the broker", what)
+	}
+	for i := range calls {
+		for _, f := range []Fault{{Before: Status(http.StatusBadGateway)}, {Before: Status(http.StatusBadGateway), Times: -1}, {Before: r.Unclear, Times: -1}} {
+			f.Skip = i
+			r.Server.Inject(f)
+			failed, wrong := read(ctx)
+			r.Server.Heal()
+			if r.heard(failed) == nil && wrong != nil {
+				return fmt.Errorf("%s with request %d of %d failing gave a wrong answer instead of an error: %w", what, i+1, calls, wrong)
+			}
+		}
+	}
+	return nil
+}
 
 // call runs an order call and checks that it comes back in time.
 func (r *Rig) call(ctx context.Context, limit time.Duration, f func(context.Context) connector.Outcome) (connector.Outcome, error) {
@@ -171,7 +260,12 @@ func (r *Rig) call(ctx context.Context, limit time.Duration, f func(context.Cont
 }
 
 func (r *Rig) place(ctx context.Context, q connector.OrderRequest) (connector.Outcome, error) {
-	return r.call(ctx, writeDeadline, func(ctx context.Context) connector.Outcome { return r.Connector.Place(ctx, q) })
+	return r.placeIn(ctx, writeDeadline, q)
+}
+
+func (r *Rig) placeIn(ctx context.Context, limit time.Duration, q connector.OrderRequest) (connector.Outcome, error) {
+	r.sends++
+	return r.call(ctx, limit, func(ctx context.Context) connector.Outcome { return r.Connector.Place(ctx, q) })
 }
 
 func (r *Rig) closing(p connector.Position, volume connector.Decimal) connector.CloseRequest {
@@ -179,11 +273,12 @@ func (r *Rig) closing(p connector.Position, volume connector.Decimal) connector.
 }
 
 func (r *Rig) close(ctx context.Context, q connector.CloseRequest) (connector.Outcome, error) {
+	r.sends++
 	return r.call(ctx, writeDeadline, func(ctx context.Context) connector.Outcome { return r.Connector.Close(ctx, q) })
 }
 
 func (r *Rig) find(ctx context.Context, ref string, since time.Time) (connector.Found, error) {
-	f, err := r.Connector.Find(ctx, ref, since)
+	f, err := r.reads().Find(ctx, ref, since)
 	return f, r.heard(err)
 }
 
@@ -238,8 +333,12 @@ func sameExecutions(got []connector.Execution, want []Fill) error {
 	if len(got) != len(want) {
 		return fmt.Errorf("%d executions, the broker has %d", len(got), len(want))
 	}
-	for i, x := range got {
-		if w := want[i]; x.ID != w.ID || !x.Volume.Equal(w.Volume) || !x.Price.Equal(w.Price) || x.Time.Sub(w.Time).Abs() > time.Second {
+	for _, x := range got {
+		i := slices.IndexFunc(want, func(f Fill) bool { return f.ID == x.ID })
+		if i < 0 {
+			return fmt.Errorf("execution %+v is not the broker's", x)
+		}
+		if w := want[i]; !x.Volume.Equal(w.Volume) || !x.Price.Equal(w.Price) || x.Time.Sub(w.Time).Abs() > time.Second {
 			return fmt.Errorf("execution %+v, the broker has %+v", x, w)
 		}
 	}
@@ -281,7 +380,7 @@ func (r *Rig) ordersOf(ref string) (n int) {
 
 // position reads the one position through the connector and compares it.
 func (r *Rig) position(ctx context.Context) (connector.Position, error) {
-	ps, err := r.Connector.Positions(ctx)
+	ps, err := r.reads().Positions(ctx)
 	if r.heard(err) != nil {
 		return connector.Position{}, fmt.Errorf("Positions: %w", err)
 	}
@@ -300,7 +399,7 @@ func (r *Rig) position(ctx context.Context) (connector.Position, error) {
 }
 
 func (r *Rig) flat(ctx context.Context) error {
-	ps, err := r.Connector.Positions(ctx)
+	ps, err := r.reads().Positions(ctx)
 	if r.heard(err) != nil {
 		return fmt.Errorf("Positions: %w", err)
 	}
@@ -342,7 +441,7 @@ func (r *Rig) rest(ctx context.Context, q connector.OrderRequest) (connector.Pen
 
 // pending finds q in the book, with every field.
 func (r *Rig) pending(ctx context.Context, q connector.OrderRequest) (connector.PendingOrder, error) {
-	b, err := r.Connector.Orders(ctx)
+	b, err := r.reads().Orders(ctx)
 	if r.heard(err) != nil {
 		return connector.PendingOrder{}, fmt.Errorf("Orders: %w", err)
 	}

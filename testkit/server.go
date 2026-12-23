@@ -41,7 +41,7 @@ func Status(code int) http.HandlerFunc {
 }
 
 // Request is one request the server got.
-type Request struct{ Method, Host, Path string }
+type Request struct{ Method, Host, Path, Query string }
 
 // Server is a broker's HTTP API with faults.
 type Server struct {
@@ -109,7 +109,7 @@ func (s *Server) Count(method, path string) int {
 func (s *Server) fault(r *http.Request) *Fault {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.requests = append(s.requests, Request{r.Method, r.Host, r.URL.Path})
+	s.requests = append(s.requests, Request{r.Method, r.Host, r.URL.Path, r.URL.RawQuery})
 	for _, f := range s.faults {
 		if f.Times == 0 || f.Method != "" && f.Method != r.Method || !strings.HasPrefix(r.URL.Path, f.Path) {
 			continue
