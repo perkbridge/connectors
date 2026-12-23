@@ -401,6 +401,9 @@ func (r *Rig) position(ctx context.Context) (connector.Position, error) {
 	if p.OpenedAt.IsZero() {
 		return p, errors.New("Positions: no opening time")
 	}
+	if p.Profit == nil || p.Swap == nil {
+		return p, errors.New("Positions: no profit or no swap: the risk engine cannot use the account")
+	}
 	return p, nil
 }
 

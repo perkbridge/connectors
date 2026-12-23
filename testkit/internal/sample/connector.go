@@ -84,6 +84,9 @@ type Bugs struct {
 	CloseUnseenRejected  bool
 	CloseUnseenAgain     bool
 	DealsSkipTooMany     bool
+	PositionWithoutSwap  bool
+	OpsShareID           bool
+	OpsIDIsPlace         bool
 	OpsCoverEverything   bool
 }
 
@@ -324,7 +327,11 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 	ps, err := all[testkit.Position](ctx, c, "/positions", nil)
 	var out []connector.Position
 	for _, p := range ps {
-		out = append(out, connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: p.Side, Volume: p.Volume, Price: p.Price, SL: p.SL, TP: p.TP, OpenedAt: p.Opened})
+		x := connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: p.Side, Volume: p.Volume, Price: p.Price, SL: p.SL, TP: p.TP, OpenedAt: p.Opened, Profit: &connector.Decimal{}, Swap: &connector.Decimal{}}
+		if c.bugs.PositionWithoutSwap {
+			x.Swap = nil
+		}
+		out = append(out, x)
 	}
 	return out, err
 }
@@ -635,6 +642,15 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 		b.CoveredFrom = oldest
 	}
 	for _, m := range moves {
+		if c.bugs.OpsShareID && m.Symbol != "" {
+			m.ID = m.Symbol
+		}
+		if c.bugs.OpsIDIsPlace {
+			if m.Time.Before(since) {
+				continue
+			}
+			m.ID = strconv.Itoa(len(b.Ops) + 1)
+		}
 		b.Ops = append(b.Ops, connector.BalanceOp{ID: m.ID, Time: m.Time, Kind: m.Kind, Amount: m.Amount, Currency: "USDT"})
 	}
 	return b, nil
