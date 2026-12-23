@@ -297,10 +297,11 @@ func (c *Connector) Symbols(ctx context.Context) ([]connector.SymbolSpec, error)
 	if err != nil {
 		return nil, err
 	}
-	// Bybit leaves these out unless they are asked for.
+	// Bybit leaves these out unless they are asked for. They can only be closed
+	// here, so an error must not take away the others.
 	early, err := pages[instrument](ctx, api, path, url.Values{"category": {"linear"}, "status": {"PreLaunch"}, "limit": {"1000"}})
 	if err != nil {
-		return nil, err
+		early = nil
 	}
 	var out []connector.SymbolSpec
 	seen := map[string]bool{}

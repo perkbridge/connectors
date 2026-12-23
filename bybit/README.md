@@ -15,7 +15,8 @@ It is not made or endorsed by Bybit.
 Not included: spot, inverse, USDC and dated contracts, options, stop-limit
 orders, hedge mode, portfolio margin. It never changes leverage, margin mode or
 position mode. A position in a dated USDT contract, or in one that is not fully
-trading, is shown and can be closed; no new one can be opened.
+trading, is shown and can be closed; no new one can be opened. Bybit itself refuses every
+order of a contract while its opening auction runs before the launch.
 
 ## Where you can use it
 

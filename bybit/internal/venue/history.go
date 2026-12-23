@@ -22,7 +22,7 @@ const (
 	// some time after the trade.
 	late = 30 * time.Minute
 	// later is for a line that shows even after that, as Bybit warns for hours of
-	// extreme volatility: this much is read again every lookBack, a step with each
+	// extreme volatility: this much is read again every lookBack, a page with each
 	// refresh.
 	later    = 24 * time.Hour
 	lookBack = 10 * time.Minute
@@ -73,8 +73,9 @@ func newLedger() *ledger {
 }
 
 // read returns the lines since a time, oldest first. They are at most as old as
-// fresh says. The caller must not change them.
-func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration) ([]entry, error) {
+// fresh says. With again, a part of the last day may be read once more. The
+// caller must not change the lines.
+func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -97,7 +98,7 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 		var news []entry
 		// A second more, because our idea of Bybit's clock is not exact.
 		for end := now.Add(time.Second); !end.Before(start); {
-			some, first, err := newest(ctx, api, start, end)
+			some, first, err := newest(ctx, api, start, end, step)
 			if err != nil {
 				return nil, err
 			}
@@ -109,12 +110,12 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 		}
 		i := l.index(start)
 		l.lines, l.to = merge(l.lines[:i:i], l.lines[i:], news), now
-		if err := l.readAgain(ctx, api, now); err != nil {
-			return nil, err
+		if again {
+			l.readAgain(ctx, api, now)
 		}
 	}
 	for l.from.After(since) {
-		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond))
+		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond), step)
 		if err != nil {
 			return nil, err
 		}
@@ -126,11 +127,13 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 	return l.lines[l.index(since):], nil
 }
 
-// readAgain reads a step of the last day once more.
-func (l *ledger) readAgain(ctx context.Context, api *client, now time.Time) error {
+// readAgain reads a page of the last day once more. It is an extra: what it
+// cannot read soon must not hold up the lines that are there, and waits for the
+// next round.
+func (l *ledger) readAgain(ctx context.Context, api *client, now time.Time) {
 	if l.again.IsZero() {
 		if now.Sub(l.checked) < lookBack {
-			return nil
+			return
 		}
 		l.again, l.checked = now, now
 	}
@@ -138,20 +141,20 @@ func (l *ledger) readAgain(ctx context.Context, api *client, now time.Time) erro
 	if start.Before(l.from) {
 		start = l.from
 	}
-	if !l.again.After(start) {
+	if l.again.Before(start) {
 		l.again = time.Time{}
-		return nil
+		return
 	}
-	some, first, err := newest(ctx, api, start, l.again)
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	some, first, err := newest(ctx, api, start, l.again, 1)
 	if err != nil {
-		return err
+		l.again = time.Time{}
+		return
 	}
 	i, j := l.index(first), l.index(l.again.Add(time.Millisecond))
 	l.lines = slices.Concat(merge(l.lines[:i:i], l.lines[i:j], some), l.lines[j:])
-	if l.again = first; !first.After(start) {
-		l.again = time.Time{}
-	}
-	return nil
+	l.again = first.Add(-time.Millisecond)
 }
 
 // index is the place of the first line at or after t.
@@ -180,15 +183,15 @@ func merge(lines, old, news []entry) []entry {
 }
 
 // newest reads the end of [from, to]: all of it, or as much as fits into some
-// pages, since Bybit gives the newest lines first. It returns the lines, oldest
+// (most) pages, since Bybit gives the newest lines first. It returns the lines, oldest
 // first, and the moment they start at.
-func newest(ctx context.Context, api *client, from, to time.Time) ([]entry, time.Time, error) {
+func newest(ctx context.Context, api *client, from, to time.Time, most int) ([]entry, time.Time, error) {
 	if start := to.Add(-week); from.Before(start) {
 		from = start
 	}
 	const path = "/v5/account/transaction-log"
 	q := url.Values{"accountType": {"UNIFIED"}, "currency": {"USDT"}, "startTime": {ms(from)}, "endTime": {ms(to)}, "limit": {"50"}}
-	list, more, err := somePages[entry](ctx, api, path, q, step)
+	list, more, err := somePages[entry](ctx, api, path, q, most)
 	if err != nil {
 		return nil, to, err
 	}
@@ -257,7 +260,7 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 			fresh = 10 * time.Second // the next page of one read
 		}
 	}
-	lines, err := api.log.read(ctx, api, m.at, fresh)
+	lines, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
 	if err != nil {
 		return connector.DealPage{}, err
 	}
@@ -345,7 +348,7 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 		return connector.BalanceOps{}, err
 	}
 	from := api.reach(since)
-	lines, err := api.log.read(ctx, api, from, 0)
+	lines, err := api.log.read(ctx, api, from, 0, false)
 	if err != nil {
 		return connector.BalanceOps{}, err
 	}

@@ -523,18 +523,35 @@ func TestLateLine(t *testing.T) {
 		l := r.Connector.(*Connector).api.log
 		l.checked = l.checked.Add(-time.Hour)
 		n, asked := 0, 0
-		for ; n != 601 && asked < 6; asked++ {
+		for ; n != 601 && asked < 20; asked++ {
 			n = dealsSince(t, r, 48*time.Hour)
 		}
 		if n != 601 {
 			t.Errorf("%s late, after a while: %d deals", late, n)
 		}
-		for range 6 {
+		for range 20 {
 			n = dealsSince(t, r, 48*time.Hour)
 		}
 		if n != 601 || !l.again.IsZero() {
 			t.Errorf("%s late, at the end: %d deals, still at %s", late, n, l.again)
 		}
+	}
+}
+
+// The second look is an extra: its failure takes nothing away.
+func TestSecondLookFails(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	hold(t, f.b, "BTCUSDT", connector.Buy)
+	dealsSince(t, r, 48*time.Hour)
+	l := r.Connector.(*Connector).api.log
+	l.checked = l.checked.Add(-time.Hour)
+	r.Server.Inject(testkit.Fault{Path: "/v5/account/transaction-log", Skip: 2, Times: -1, Before: testkit.Status(http.StatusBadGateway)})
+	if n := dealsSince(t, r, 48*time.Hour); n != 1 {
+		t.Errorf("%d deals of 1", n)
+	}
+	if asked := r.Server.Count(http.MethodGet, "/v5/account/transaction-log"); l.checked.Before(time.Now().Add(-time.Minute)) || !l.again.IsZero() {
+		t.Errorf("there was no second look, or it did not end (%d requests)", asked)
 	}
 }
 
@@ -730,6 +747,12 @@ func TestSymbols(t *testing.T) {
 	if err != nil || !slices.Equal(names, []string{"BTCUSDT", "ETHUSDT", "BTCUSDT-25JUN27", "NEWUSDT"}) || list[0].Digits != 1 {
 		t.Errorf("%v, %+v, %v", names, list, err)
 	}
+	// Without the contracts before their launch the others are still there.
+	r.Server.Inject(testkit.Fault{Path: "/v5/market/instruments-info", Skip: 2, Times: -1, Before: say(10001, "x")})
+	if some, err := r.Connector.Symbols(t.Context()); err != nil || len(some) != 3 {
+		t.Errorf("%d symbols, %v", len(some), err)
+	}
+	r.Server.Heal()
 	// What is not traded here can be closed: a user may hold it.
 	for n, want := range []connector.TradeDirections{connector.Both, connector.Both, connector.CloseOnly, connector.CloseOnly} {
 		if list[n].TradeDirections != want {
