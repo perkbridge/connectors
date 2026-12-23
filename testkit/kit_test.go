@@ -116,6 +116,7 @@ func TestMistakes(t *testing.T) {
 		"unseen close again":         {sample.Bugs{CloseUnseenAgain: true}, []string{"close-answer-lost"}},
 		"deals skip after 429":       {sample.Bugs{DealsSkipTooMany: true}, []string{"deals-incomplete"}},
 		"position without a swap":    {sample.Bugs{PositionWithoutSwap: true}, []string{"market-order"}},
+		"funding shares an id":       {sample.Bugs{OpsShareID: true}, []string{"balance-ops"}},
 		"cancel is always success":   {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
 	} {
 		t.Run(name, func(t *testing.T) {

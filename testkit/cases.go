@@ -1495,14 +1495,15 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 	}
 	seen := map[string]bool{}
 	for _, w := range want {
-		i := slices.IndexFunc(got.Ops, func(o connector.BalanceOp) bool { return o.ID == w.ID })
-		if i < 0 || seen[w.ID] || !got.Ops[i].Amount.Equal(w.Amount) || got.Ops[i].Currency == "" {
-			return fmt.Errorf("BalanceOps: %+v is missing or different", w)
+		// The id may be the connector's own, for a broker whose ids are not
+		// unique: the platform only needs one for each operation.
+		i := slices.IndexFunc(got.Ops, func(o connector.BalanceOp) bool {
+			return !seen[o.ID] && o.Amount.Equal(w.Amount) && o.Currency != "" && o.Time.Sub(w.Time).Abs() < time.Second && (w.Symbol != "" || o.Kind == w.Kind)
+		})
+		if i < 0 {
+			return fmt.Errorf("BalanceOps: %+v is missing or different, or its id came twice", w)
 		}
-		if k := got.Ops[i].Kind; w.Symbol == "" && k != w.Kind {
-			return fmt.Errorf("BalanceOps: %s is a %s, want a %s", w.ID, k, w.Kind)
-		}
-		seen[w.ID] = true
+		seen[got.Ops[i].ID] = true
 	}
 	ages := time.Now().Add(-10 * 365 * 24 * time.Hour)
 	if got, err := read(ctx, ages); r.heard(err) == nil && got.Complete && !got.CoveredFrom.After(ages) {
