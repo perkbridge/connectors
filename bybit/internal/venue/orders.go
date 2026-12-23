@@ -1,0 +1,567 @@
+package venue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/url"
+	"slices"
+	"time"
+
+	"github.com/perkbridge/connector-go/connector"
+)
+
+const (
+	pathCreate  = "/v5/order/create"
+	pathAmend   = "/v5/order/amend"
+	pathCancel  = "/v5/order/cancel"
+	pathStops   = "/v5/position/trading-stop"
+	pathOpen    = "/v5/order/realtime"
+	pathHistory = "/v5/order/history"
+	pathFills   = "/v5/execution/list"
+
+	week = 7 * 24 * time.Hour // the longest window of one history request
+)
+
+// order is an order as Bybit reports it.
+type order struct {
+	OrderID, OrderLinkID, Symbol, Side, OrderStatus, OrderType, TimeInForce, StopOrderType, RejectReason string
+	Price, Qty, CumExecQty, TriggerPrice, TakeProfit, StopLoss                                           num
+	CreatedTime                                                                                          millis
+}
+
+var states = map[string]connector.OrderState{
+	"New": connector.StateWorking, "PartiallyFilled": connector.StateWorking, "Untriggered": connector.StateWorking,
+	"Triggered": connector.StateWorking, // on its way from a stop to a market order
+	"Filled":    connector.StateFilled, "Rejected": connector.StateRejected,
+	"Cancelled": connector.StateCancelled, "Deactivated": connector.StateCancelled, "PartiallyFilledCanceled": connector.StateCancelled,
+}
+
+// fill is one execution of an order.
+type fill struct {
+	OrderID, OrderLinkID, Symbol, ExecID string
+	ExecQty, ExecPrice, OrderQty         num
+	ExecTime                             millis
+}
+
+// protective are the orders that Bybit makes from a position's stop loss and
+// take profit, or that a user added to a position. They only close it, and the
+// platform sees the position's own stops there.
+var protective = []string{"TakeProfit", "StopLoss", "TrailingStop", "PartialTakeProfit", "PartialStopLoss", "MmRateClose"}
+
+// Orders implements connector.Connector.
+func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
+	api, err := c.connected()
+	if err != nil {
+		return connector.Book{}, err
+	}
+	list, err := pages[order](ctx, api, pathOpen, url.Values{"category": {"linear"}, "settleCoin": {"USDT"}, "openOnly": {"0"}, "limit": {"50"}})
+	if err != nil {
+		return connector.Book{}, err
+	}
+	b := connector.Book{Complete: true}
+	pending := map[string]target{}
+	for _, o := range list {
+		state, known := states[o.OrderStatus]
+		if known && state != connector.StateWorking || slices.Contains(protective, o.StopOrderType) || pending[o.OrderID].symbol != "" {
+			continue // finished, a position's own stop, or moved to the next page while we read
+		}
+		p, err := pendingOrder(o)
+		if err != nil {
+			return connector.Book{}, err
+		}
+		b.Orders = append(b.Orders, p)
+		pending[o.OrderID] = target{o.Symbol, o.OrderStatus == "Untriggered"}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending = pending
+	return b, nil
+}
+
+func pendingOrder(o order) (connector.PendingOrder, error) {
+	side, ok := sides[o.Side]
+	if !ok || o.OrderID == "" || !o.Qty.set || !o.CumExecQty.set || o.CreatedTime.IsZero() {
+		return connector.PendingOrder{}, fmt.Errorf("Bybit gave an incomplete order of %s", o.Symbol)
+	}
+	open, err := minus(o.Qty.Decimal, o.CumExecQty.Decimal)
+	if err != nil {
+		return connector.PendingOrder{}, err
+	}
+	p := connector.PendingOrder{ID: o.OrderID, Symbol: o.Symbol, Side: side, Kind: connector.Limit, Volume: open, Price: o.Price.Decimal,
+		SL: o.StopLoss.price(), TP: o.TakeProfit.price(), TIF: connector.GTC, CreatedAt: o.CreatedTime.Time, Reference: o.OrderLinkID}
+	switch {
+	case o.OrderStatus != "Untriggered":
+		if o.TimeInForce == "FOK" || o.TimeInForce == "IOC" {
+			p.TIF = connector.TimeInForce(map[string]string{"FOK": "fok", "IOC": "ioc"}[o.TimeInForce])
+		}
+	case o.OrderType == "Market": // Bybit calls it IOC, for the market order it becomes
+		p.Kind, p.Price = connector.Stop, o.TriggerPrice.Decimal
+	default:
+		p.Kind, p.StopPrice = connector.StopLimit, o.TriggerPrice.price()
+	}
+	return p, nil
+}
+
+type createBody struct {
+	Category         string `json:"category"`
+	Symbol           string `json:"symbol"`
+	Side             string `json:"side"`
+	OrderType        string `json:"orderType"`
+	Qty              string `json:"qty"`
+	Price            string `json:"price,omitempty"`
+	TimeInForce      string `json:"timeInForce"`
+	OrderLinkID      string `json:"orderLinkId"`
+	PositionIdx      int    `json:"positionIdx"`
+	ReduceOnly       bool   `json:"reduceOnly"`
+	TriggerPrice     string `json:"triggerPrice,omitempty"`
+	TriggerDirection int    `json:"triggerDirection,omitempty"` // 1 when the price rises to it, 2 when it falls
+	TriggerBy        string `json:"triggerBy,omitempty"`
+	stopsBody
+}
+
+// stopsBody are the stops of a whole position. An empty one is left as it is,
+// "0" removes it.
+type stopsBody struct {
+	TakeProfit  string `json:"takeProfit,omitempty"`
+	StopLoss    string `json:"stopLoss,omitempty"`
+	TpslMode    string `json:"tpslMode,omitempty"`
+	TpTriggerBy string `json:"tpTriggerBy,omitempty"`
+	SlTriggerBy string `json:"slTriggerBy,omitempty"`
+}
+
+func stops(sl, tp *connector.Decimal) stopsBody {
+	var b stopsBody
+	if sl != nil {
+		b.StopLoss, b.SlTriggerBy, b.TpslMode = sl.String(), "LastPrice", "Full"
+	}
+	if tp != nil {
+		b.TakeProfit, b.TpTriggerBy, b.TpslMode = tp.String(), "LastPrice", "Full"
+	}
+	return b
+}
+
+// Place implements connector.Connector.
+func (c *Connector) Place(ctx context.Context, r connector.OrderRequest) connector.Outcome {
+	b := createBody{Symbol: r.Symbol, Side: bybitSide(r.Side), Qty: r.Volume.String(), OrderLinkID: r.Reference, stopsBody: stops(r.SL, r.TP)}
+	no := connector.Rejected(connector.RejectOther, fmt.Sprintf("a %s order with the time in force %s is not supported", r.Kind, r.TIF))
+	switch {
+	case r.Kind == connector.Market && (r.TIF == connector.IOC || r.TIF == connector.GTC):
+		b.OrderType, b.TimeInForce = "Market", "IOC"
+	case r.Kind != connector.Market && r.Price == nil:
+		return connector.Rejected(connector.InvalidPrice, "the order has no price")
+	case r.Kind == connector.Limit:
+		b.OrderType, b.Price = "Limit", r.Price.String()
+		b.TimeInForce = map[connector.TimeInForce]string{connector.GTC: "GTC", connector.IOC: "IOC", connector.FOK: "FOK"}[r.TIF]
+		if b.TimeInForce == "" {
+			return no
+		}
+	case r.Kind == connector.Stop && r.TIF == connector.GTC:
+		b.OrderType, b.TimeInForce = "Market", "IOC"
+		b.TriggerPrice, b.TriggerBy, b.TriggerDirection = r.Price.String(), "LastPrice", 1
+		if r.Side == connector.Sell {
+			b.TriggerDirection = 2
+		}
+	default:
+		return no
+	}
+	return c.send(ctx, b)
+}
+
+// Close implements connector.Connector. The order can only reduce.
+func (c *Connector) Close(ctx context.Context, r connector.CloseRequest) connector.Outcome {
+	b := createBody{Symbol: r.Symbol, Side: "Sell", OrderType: "Market", TimeInForce: "IOC", Qty: r.Volume.String(), OrderLinkID: r.Reference, ReduceOnly: true}
+	if r.Side == connector.Sell {
+		b.Side = "Buy"
+	}
+	c.mu.Lock()
+	hedged := c.hedged[r.Symbol]
+	c.mu.Unlock()
+	if hedged { // not supported, but what is open can always be closed
+		b.PositionIdx = 1
+		if r.Side == connector.Sell {
+			b.PositionIdx = 2
+		}
+	}
+	return c.send(ctx, b)
+}
+
+// send sends an order once and then reads what became of it. Bybit's answer
+// says only that it received the order.
+func (c *Connector) send(ctx context.Context, b createBody) connector.Outcome {
+	api, err := c.connected()
+	if err != nil {
+		return notSent(err)
+	}
+	b.Category = "linear"
+	ctx = urgent(ctx)
+	sent := api.now()
+	if err := api.post(ctx, pathCreate, b, nil); err != nil {
+		return failed(err)
+	}
+	return watch(ctx, api, b, sent)
+}
+
+// notSent is the outcome of a request that never left.
+func notSent(err error) connector.Outcome {
+	return connector.Rejected(connector.RejectOther, "not sent: "+err.Error())
+}
+
+// failed is the outcome of a request that was not answered with "received".
+func failed(err error) connector.Outcome {
+	no := refusal(err)
+	if no == nil {
+		return connector.Uncertain(err.Error())
+	}
+	code := connector.RejectOther
+	switch no.code {
+	case 110004, 110006, 110007, 110012, 110044, 110045, 110052:
+		code = connector.NoMoney
+	case 110003, 110092, 110093:
+		code = connector.InvalidPrice
+	case 110017, 110094:
+		code = connector.InvalidVolume
+	case 110009, 110020, 110021, 110090:
+		code = connector.LimitReached
+	case 10005, 10024, 10027:
+		code = connector.TradingDisabled
+	}
+	return connector.Rejected(code, no.Error())
+}
+
+// watch reads an order that Bybit received until it is final, for a few
+// seconds. It reports what Bybit says, or that it does not know.
+func watch(ctx context.Context, api *client, b createBody, sent time.Time) connector.Outcome {
+	until := time.Now().Add(4 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
+		until = d.Add(-500 * time.Millisecond)
+	}
+	pending := b.TriggerPrice != "" || b.TimeInForce == "GTC"
+	what := "Bybit received the order; it does not show yet"
+	for pause := 50 * time.Millisecond; ; pause = min(2*pause, 500*time.Millisecond) {
+		var l struct{ List []order }
+		if err := api.get(ctx, pathOpen, url.Values{"category": {"linear"}, "orderLinkId": {b.OrderLinkID}}, &l); err != nil {
+			return connector.Uncertain("Bybit received the order; reading it failed: " + err.Error())
+		}
+		if len(l.List) == 1 && l.List[0].OrderLinkID == b.OrderLinkID {
+			o := l.List[0]
+			what = "Bybit received the order; its state is " + o.OrderStatus
+			state, known := states[o.OrderStatus]
+			switch {
+			case !known || !o.CumExecQty.set:
+				return connector.Uncertain(what)
+			case state == connector.StateWorking && pending:
+				return connector.Uncertain(what)
+			case state == connector.StateWorking:
+			case o.CumExecQty.IsZero() && state != connector.StateFilled:
+				return connector.Rejected(connector.RejectOther, fmt.Sprintf("Bybit ended the order without a fill (%s, %s)", o.OrderStatus, o.RejectReason))
+			default:
+				fills, err := readFills(ctx, api, b.OrderLinkID, sent.Add(-time.Hour), api.now().Add(time.Minute))
+				if err != nil {
+					return connector.Uncertain("the order ended; reading its fills failed: " + err.Error())
+				}
+				if x, err := executions(fills, o.OrderID); err == nil && sum(x).Cmp(o.CumExecQty.Rat()) == 0 {
+					if state == connector.StateFilled {
+						return connector.Filled(o.OrderID, x, b.Symbol)
+					}
+					return connector.PartiallyFilled(o.OrderID, x, b.Symbol)
+				}
+				what = "the order ended; its fills do not show yet"
+			}
+		}
+		if time.Until(until) < pause {
+			return connector.Uncertain(what)
+		}
+		select {
+		case <-ctx.Done():
+			return connector.Uncertain(what)
+		case <-time.After(pause):
+		}
+	}
+}
+
+func readFills(ctx context.Context, api *client, ref string, from, to time.Time) ([]fill, error) {
+	return pages[fill](ctx, api, pathFills, url.Values{"category": {"linear"}, "orderLinkId": {ref}, "startTime": {ms(from)}, "endTime": {ms(to)}, "limit": {"100"}})
+}
+
+// executions are the fills of one order.
+func executions(fills []fill, orderID string) ([]connector.Execution, error) {
+	var out []connector.Execution
+	seen := map[string]bool{}
+	for _, f := range fills {
+		if f.OrderID != orderID || seen[f.ExecID] {
+			continue
+		}
+		if f.ExecID == "" || !f.ExecQty.set || !f.ExecPrice.set || f.ExecTime.IsZero() {
+			return nil, errors.New("Bybit gave an incomplete execution")
+		}
+		seen[f.ExecID] = true
+		out = append(out, connector.Execution{ID: f.ExecID, Volume: f.ExecQty.Decimal, Price: f.ExecPrice.Decimal, Time: f.ExecTime.Time})
+	}
+	return out, nil
+}
+
+func sum(xs []connector.Execution) *big.Rat {
+	total := new(big.Rat)
+	for _, x := range xs {
+		total.Add(total, x.Volume.Rat())
+	}
+	return total
+}
+
+// farthest is how far Find looks back.
+const farthest = 30 * 24 * time.Hour
+
+// Find implements connector.Connector. It asks Bybit for everything with this
+// reference: executions, open and just finished orders, and the history of
+// finished and of cancelled orders. Any part that fails is an error.
+func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (connector.Found, error) {
+	api, err := c.connected()
+	if err != nil {
+		return connector.Found{}, err
+	}
+	reach := farthest
+	if api.base == demo {
+		reach = week // a demo account forgets its orders then
+	}
+	now := api.now()
+	if oldest := now.Add(-reach); since.Before(oldest.Add(-time.Second)) {
+		since = oldest
+	}
+	for range 3 {
+		// The executions come first: an order that filled was there before, so
+		// the orders, which are read after, must show it.
+		f, err := find(ctx, api, ref, since)
+		if !errors.Is(err, errMoving) {
+			return f, err
+		}
+		select {
+		case <-ctx.Done():
+			return connector.Found{}, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return connector.Found{}, errMoving
+}
+
+var errMoving = errors.New("Bybit's orders and executions do not agree yet")
+
+func find(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, error) {
+	end := api.now().Add(time.Minute)
+	var fills []fill
+	var windows []url.Values
+	for from := since; from.Before(end); from = from.Add(week) {
+		to := from.Add(week)
+		if to.After(end) {
+			to = end
+		}
+		some, err := readFills(ctx, api, ref, from, to)
+		if err != nil {
+			return connector.Found{}, err
+		}
+		fills = append(fills, some...)
+		windows = append(windows, url.Values{"startTime": {ms(from)}, "endTime": {ms(to)}})
+	}
+	var orders []order
+	read := func(path string, q url.Values) error {
+		q.Set("category", "linear")
+		q.Set("orderLinkId", ref)
+		q.Set("limit", "50")
+		some, err := pages[order](ctx, api, path, q)
+		orders = append(orders, some...)
+		return err
+	}
+	if err := read(pathOpen, url.Values{}); err != nil {
+		return connector.Found{}, err
+	}
+	for _, w := range windows {
+		if err := read(pathHistory, w); err != nil {
+			return connector.Found{}, err
+		}
+		// Without this Bybit leaves out what was cancelled or rejected.
+		w.Set("orderStatus", "Cancelled,Rejected,Deactivated")
+		if err := read(pathHistory, w); err != nil {
+			return connector.Found{}, err
+		}
+	}
+	return found(ref, since, api.now(), orders, fills)
+}
+
+func found(ref string, since, now time.Time, orders []order, fills []fill) (connector.Found, error) {
+	f := connector.Found{CoveredFrom: since}
+	byID := map[string]order{}
+	var ids []string
+	for _, o := range orders {
+		if _, known := states[o.OrderStatus]; !known || o.OrderLinkID != ref || o.OrderID == "" || !o.CumExecQty.set {
+			return connector.Found{}, fmt.Errorf("Bybit gave an order that this connector cannot read (state %q)", o.OrderStatus)
+		}
+		old, seen := byID[o.OrderID]
+		if !seen {
+			ids = append(ids, o.OrderID)
+		}
+		if !seen || states[old.OrderStatus] == connector.StateWorking {
+			byID[o.OrderID] = o // an end is final
+		}
+	}
+	for _, x := range fills {
+		if x.OrderLinkID != ref {
+			return connector.Found{}, errors.New("Bybit gave an execution of another order")
+		}
+		if _, seen := byID[x.OrderID]; !seen && !slices.Contains(ids, x.OrderID) {
+			ids = append(ids, x.OrderID)
+		}
+	}
+	for _, id := range ids {
+		xs, err := executions(fills, id)
+		if err != nil {
+			return connector.Found{}, err
+		}
+		r := connector.FoundOrder{ID: id, Reference: ref, Executions: xs}
+		if o, ok := byID[id]; ok {
+			r.State, r.Message = states[o.OrderStatus], o.RejectReason
+			if sum(xs).Cmp(o.CumExecQty.Rat()) != 0 {
+				return connector.Found{}, errMoving
+			}
+		} else if r.State, err = forgotten(fills, id, xs, now); err != nil {
+			return connector.Found{}, err
+		}
+		for _, x := range fills {
+			if x.OrderID == id && !slices.Contains(r.PositionIDs, x.Symbol) {
+				r.PositionIDs = append(r.PositionIDs, x.Symbol)
+			}
+		}
+		f.Orders = append(f.Orders, r)
+	}
+	return f, nil
+}
+
+// forgotten is the state of an order of which only executions are left. An open
+// order would have been listed, so this one ended; Bybit forgets a cancelled
+// order after a day.
+func forgotten(fills []fill, id string, xs []connector.Execution, now time.Time) (connector.OrderState, error) {
+	for _, x := range fills {
+		if x.OrderID == id && x.OrderQty.set && sum(xs).Cmp(x.OrderQty.Rat()) == 0 {
+			return connector.StateFilled, nil
+		}
+	}
+	for _, x := range xs {
+		if now.Sub(x.Time) < 10*time.Minute {
+			return "", errMoving // Bybit is late with the order, not done with it
+		}
+	}
+	return connector.StateCancelled, nil
+}
+
+// target finds the order of a change: the last book, or Bybit.
+func (c *Connector) target(ctx context.Context, api *client, id string) (target, error) {
+	c.mu.Lock()
+	t, ok := c.pending[id]
+	c.mu.Unlock()
+	if ok {
+		return t, nil
+	}
+	var l struct{ List []order }
+	if err := api.get(ctx, pathOpen, url.Values{"category": {"linear"}, "orderId": {id}}, &l); err != nil {
+		return target{}, err
+	}
+	for _, o := range l.List {
+		if o.OrderID == id {
+			return target{o.Symbol, o.OrderStatus == "Untriggered"}, nil
+		}
+	}
+	return target{}, errors.New("Bybit has no open order with this id")
+}
+
+// change sends a change once. The platform confirms it by reading.
+func change(ctx context.Context, api *client, path string, body any) connector.Outcome {
+	err := api.post(ctx, path, body, nil)
+	switch {
+	case err == nil:
+		return connector.Uncertain("Bybit received the change; confirm it by reading")
+	case notChanged(err):
+		return connector.Uncertain("nothing to change: Bybit has these values already")
+	}
+	return failed(err)
+}
+
+// Cancel implements connector.Connector.
+func (c *Connector) Cancel(ctx context.Context, r connector.CancelRequest) connector.Outcome {
+	api, err := c.connected()
+	if err != nil {
+		return notSent(err)
+	}
+	ctx = urgent(ctx)
+	t, err := c.target(ctx, api, r.OrderID)
+	if err != nil {
+		return notSent(err)
+	}
+	return change(ctx, api, pathCancel, map[string]string{"category": "linear", "symbol": t.symbol, "orderId": r.OrderID})
+}
+
+// Modify implements connector.Modifier.
+func (c *Connector) Modify(ctx context.Context, r connector.ModifyRequest) connector.Outcome {
+	api, err := c.connected()
+	if err != nil {
+		return notSent(err)
+	}
+	ctx = urgent(ctx)
+	sl, tp := r.SL, r.TP
+	if r.ClearSL {
+		sl = &connector.Decimal{}
+	}
+	if r.ClearTP {
+		tp = &connector.Decimal{}
+	}
+	if r.TargetKind == connector.TargetPosition {
+		return c.moveStops(ctx, api, r.TargetID, sl, tp)
+	}
+	t, err := c.target(ctx, api, r.TargetID)
+	if err != nil {
+		return notSent(err)
+	}
+	b := struct {
+		Category     string `json:"category"`
+		Symbol       string `json:"symbol"`
+		OrderID      string `json:"orderId"`
+		Price        string `json:"price,omitempty"`
+		TriggerPrice string `json:"triggerPrice,omitempty"`
+		stopsBody
+	}{Category: "linear", Symbol: t.symbol, OrderID: r.TargetID, stopsBody: stops(sl, tp)}
+	switch {
+	case r.StopPrice != nil:
+		return connector.Rejected(connector.RejectOther, "stop-limit orders are not supported")
+	case r.Price != nil && t.conditional:
+		b.TriggerPrice = r.Price.String()
+	case r.Price != nil:
+		b.Price = r.Price.String()
+	}
+	return change(ctx, api, pathAmend, b)
+}
+
+// moveStops sets the stops of a whole position. It always sends both: Bybit does
+// not document what becomes of one that is left out.
+func (c *Connector) moveStops(ctx context.Context, api *client, symbol string, sl, tp *connector.Decimal) connector.Outcome {
+	list, err := c.positions(ctx, api, url.Values{"symbol": {symbol}})
+	if err != nil {
+		return notSent(err)
+	}
+	list = slices.DeleteFunc(list, func(p position) bool { return p.Symbol != symbol || p.Size.IsZero() })
+	if len(list) != 1 {
+		return notSent(fmt.Errorf("Bybit has %d positions of %s", len(list), symbol))
+	}
+	p := list[0]
+	if sl == nil {
+		sl = p.StopLoss.price()
+	}
+	if tp == nil {
+		tp = p.TakeProfit.price()
+	}
+	b := struct {
+		Category    string `json:"category"`
+		Symbol      string `json:"symbol"`
+		PositionIdx int    `json:"positionIdx"`
+		stopsBody
+	}{"linear", symbol, p.PositionIdx, stops(sl, tp)}
+	return change(ctx, api, pathStops, b)
+}

@@ -1,0 +1,4 @@
+github.com/perkbridge/connector-go v0.0.0-20261222220711-6bc2aee0c27e h1:yTG16jMD+jLrWew4KRAJC/JQ9NYgW5d0U4YWlgHLypU=
+github.com/perkbridge/connector-go v0.0.0-20261222220711-6bc2aee0c27e/go.mod h1:WWDlsETdSChoYUZeyLe+Cn+bdgyPOmyJI+7pOachGEg=
+github.com/perkbridge/connectors/testkit v0.0.0-20261223011118-00366e9b27da h1:ncGKLjuR1xEC9yS9/b9zZa0iFJMaCdaiyXvwiMinZtc=
+github.com/perkbridge/connectors/testkit v0.0.0-20261223011118-00366e9b27da/go.mod h1:MEyjnlHKcorceMV9BoQWBDA6HY0s9a7kg8s5B/Jhr/Y=

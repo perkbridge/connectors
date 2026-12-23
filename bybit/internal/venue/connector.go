@@ -1,0 +1,502 @@
+// Package venue is PerkBridge's connector to Bybit: USDT perpetual futures on a
+// unified account, one position per symbol, over the v5 REST API
+// (https://bybit-exchange.github.io/docs/v5/intro).
+package venue
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/perkbridge/connector-go/connector"
+)
+
+const (
+	live = "https://api.bybit.com"
+	demo = "https://api-demo.bybit.com"
+
+	// recheck is how often the rights of the key and the account's mode are read.
+	recheck = 5 * time.Minute
+)
+
+// Connector is the connector of one account.
+type Connector struct {
+	http *http.Client
+
+	mu      sync.Mutex
+	api     *client // nil before Connect
+	uid     string
+	session connector.Session
+	trading bool // the key may place orders and change positions
+	checked time.Time
+	// hedged are the symbols that Bybit last reported with two positions.
+	hedged map[string]bool
+	// pending are the orders of the last book: a change needs the symbol, which
+	// never changes, and the platform sends the id only.
+	pending map[string]target
+}
+
+type target struct {
+	symbol      string
+	conditional bool
+}
+
+var (
+	_ connector.BarsProvider       = (*Connector)(nil)
+	_ connector.BalanceOpsProvider = (*Connector)(nil)
+	_ connector.Modifier           = (*Connector)(nil)
+)
+
+// New returns a connector that sends its requests through t, or through the
+// account's proxy when t is nil.
+func New(t http.RoundTripper) *Connector {
+	if t == nil {
+		t = http.DefaultTransport
+	}
+	return &Connector{
+		http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // a signed request goes to Bybit only
+		}},
+		session: connector.Session{State: connector.Restarting},
+	}
+}
+
+// Connect implements connector.Connector.
+func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.Session, error) {
+	base := env.Params.Get("api_url")
+	if base != live && base != demo {
+		return connector.Session{}, errors.New("api_url is not an address of Bybit that this connector knows")
+	}
+	key, _ := env.Credentials.Get("api_key")
+	secret, _ := env.Credentials.Get("api_secret")
+	uid := env.Credentials.Reveal("uid")
+	if key.Empty() || secret.Empty() || uid == "" {
+		return connector.Session{}, errors.New("the login needs the UID, the API key and the API secret")
+	}
+	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget)}
+	c.mu.Lock()
+	c.api, c.uid, c.session, c.trading = api, uid, connector.Session{State: connector.Restarting}, false
+	c.hedged, c.pending = nil, nil
+	c.mu.Unlock()
+	if err := api.get(ctx, "/v5/market/time", nil, nil); err != nil { // sets the clock
+		return connector.Session{}, err
+	}
+	return c.check(ctx, api, uid)
+}
+
+// Session implements connector.Connector. From time to time it looks at the key
+// and the account's mode again.
+func (c *Connector) Session(ctx context.Context) (connector.Session, error) {
+	c.mu.Lock()
+	s, api, uid := c.session, c.api, c.uid
+	due := s.State == connector.Connected && time.Since(c.checked) > recheck
+	if due {
+		c.checked = time.Now().Add(time.Minute - recheck) // again in a minute if this fails
+	}
+	c.mu.Unlock()
+	if due {
+		if now, err := c.check(ctx, api, uid); err == nil {
+			return now, nil
+		}
+	}
+	return s, nil
+}
+
+// Disconnect implements connector.Connector.
+func (c *Connector) Disconnect(context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.session = connector.Session{State: connector.Restarting}
+	c.http.CloseIdleConnections()
+	return nil
+}
+
+// harmless are the groups of rights that cannot move money out of the account.
+var harmless = []string{"ContractTrade", "Derivatives", "Spot", "Options", "Exchange", "CopyTrading", "BlockTrade", "NFT", "Affiliate"}
+
+// check reads what the key may do and how the account is set up. It changes
+// nothing at Bybit.
+func (c *Connector) check(ctx context.Context, api *client, uid string) (connector.Session, error) {
+	s, trading, err := c.rights(ctx, api, uid)
+	if err == nil && s.State == connector.Connected && s.CloseOnly == "" {
+		s, err = c.mode(ctx, api)
+	}
+	if loginRefused(err) {
+		s, err = connector.Session{State: connector.Locked, Reason: connector.LoginRefused, Detail: err.Error()}, nil
+	}
+	if err != nil {
+		return connector.Session{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.api == api { // no other Connect came in between
+		c.session, c.trading, c.checked = s, trading, time.Now()
+	}
+	return s, nil
+}
+
+func (c *Connector) rights(ctx context.Context, api *client, uid string) (s connector.Session, trading bool, err error) {
+	var k struct {
+		ReadOnly    int
+		UserID      connectorID
+		Permissions map[string][]string
+	}
+	err = api.get(ctx, "/v5/user/query-api", nil, &k)
+	if api.base == demo && coded(err, 10017, 10032) {
+		// Bybit does not document this request for demo accounts. There is no
+		// money to take out of one, and then the UID is not checked either.
+		return connector.Session{State: connector.Connected}, true, nil
+	}
+	if err != nil {
+		return s, false, err
+	}
+	if k.UserID == "" || k.Permissions == nil {
+		return s, false, errors.New("Bybit did not say what the key may do")
+	}
+	if string(k.UserID) != uid {
+		return connector.Session{State: connector.Locked, Reason: connector.LoginRefused, Detail: "The API key belongs to another Bybit account than the UID you entered."}, false, nil
+	}
+	var danger []string
+	for group, rights := range k.Permissions {
+		if len(rights) > 0 && !slices.Contains(harmless, group) {
+			danger = append(danger, group+" ("+strings.Join(rights, ", ")+")")
+		}
+	}
+	slices.Sort(danger)
+	s.State = connector.Connected
+	if len(danger) > 0 {
+		s.CloseOnly = connector.KeyCanWithdraw
+		s.Detail = "Switch off every right of the API key that can move money at Bybit: " + strings.Join(danger, ", ") + ". The connector needs only contract orders and positions."
+	}
+	contract := k.Permissions["ContractTrade"]
+	return s, k.ReadOnly == 0 && slices.Contains(contract, "Order") && slices.Contains(contract, "Position"), nil
+}
+
+// connectorID is an id that Bybit writes as a number.
+type connectorID string
+
+func (id *connectorID) UnmarshalJSON(b []byte) error {
+	*id = connectorID(strings.Trim(string(b), `"`))
+	if *id == "0" || *id == "null" {
+		*id = ""
+	}
+	return nil
+}
+
+// mode says close only when the account is not kept with one position per symbol
+// on a unified account. Isolated and cross margin are both fine.
+func (c *Connector) mode(ctx context.Context, api *client) (connector.Session, error) {
+	var a struct {
+		UnifiedMarginStatus int
+		MarginMode          string
+	}
+	if err := api.get(ctx, "/v5/account/info", nil, &a); err != nil {
+		return connector.Session{}, err
+	}
+	s := connector.Session{State: connector.Connected, CloseOnly: connector.AccountMode}
+	switch {
+	case a.MarginMode == "":
+		return connector.Session{}, errors.New("Bybit did not say which margin mode the account uses")
+	case a.UnifiedMarginStatus <= 1:
+		s.Detail = "This connector needs a unified trading account: upgrade the account at Bybit."
+		return s, nil
+	case a.MarginMode == "PORTFOLIO_MARGIN":
+		s.Detail = "Portfolio margin is not supported: switch the account to cross or isolated margin at Bybit."
+		return s, nil
+	}
+	// Bybit tells the position mode only with a position, or for a named symbol.
+	for _, q := range []url.Values{{"settleCoin": {"USDT"}}, {"symbol": {"BTCUSDT"}}} {
+		ps, err := c.positions(ctx, api, q)
+		if err != nil {
+			return connector.Session{}, err
+		}
+		if slices.ContainsFunc(ps, func(p position) bool { return p.PositionIdx != 0 }) {
+			s.Detail = "Hedge mode is not supported: switch the position mode of USDT perpetual futures to one-way at Bybit."
+			return s, nil
+		}
+	}
+	s.CloseOnly = ""
+	return s, nil
+}
+
+// connected returns the client of the session.
+func (c *Connector) connected() (*client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.api == nil || c.session.State != connector.Connected {
+		return nil, connector.ErrNotConnected
+	}
+	return c.api, nil
+}
+
+// Account implements connector.Connector. Balance and equity are those of the
+// USDT in the account.
+func (c *Connector) Account(ctx context.Context) (connector.Account, error) {
+	api, err := c.connected()
+	if err != nil {
+		return connector.Account{}, err
+	}
+	var w struct {
+		List []struct {
+			Coin []struct {
+				Coin                                                 string
+				WalletBalance, Equity, TotalOrderIM, TotalPositionIM num
+			}
+		}
+	}
+	if err := api.get(ctx, "/v5/account/wallet-balance", url.Values{"accountType": {"UNIFIED"}, "coin": {"USDT"}}, &w); err != nil {
+		return connector.Account{}, err
+	}
+	if len(w.List) != 1 {
+		return connector.Account{}, errors.New("Bybit gave no balance of a unified account")
+	}
+	c.mu.Lock()
+	a := connector.Account{Login: c.uid, Server: strings.TrimPrefix(api.base, "https://"), TradeMode: connector.Live, Currency: "USDT", TradingAllowed: c.trading, ServerTime: api.now()}
+	c.mu.Unlock()
+	if api.base == demo {
+		a.TradeMode = connector.Demo
+	}
+	for _, coin := range w.List[0].Coin {
+		if coin.Coin != "USDT" {
+			continue
+		}
+		if !coin.WalletBalance.set || !coin.Equity.set {
+			return connector.Account{}, errors.New("Bybit gave no balance or no equity in USDT")
+		}
+		margin, err := minus(coin.TotalPositionIM.Decimal, coin.TotalOrderIM.Neg())
+		if err != nil {
+			return connector.Account{}, err
+		}
+		a.Balance, a.Equity, a.Margin = coin.WalletBalance.Decimal, coin.Equity.Decimal, margin
+	}
+	return a, nil // an account that never had USDT has none
+}
+
+// Symbols implements connector.Connector: the USDT perpetual futures that trade.
+func (c *Connector) Symbols(ctx context.Context) ([]connector.SymbolSpec, error) {
+	api, err := c.connected()
+	if err != nil {
+		return nil, err
+	}
+	type instrument struct {
+		Symbol, BaseCoin, ContractType, Status, SettleCoin string
+		PriceFilter                                        struct{ TickSize num }
+		LotSizeFilter                                      struct{ MinOrderQty, MaxOrderQty, MaxMktOrderQty, QtyStep num }
+	}
+	list, err := pages[instrument](ctx, api, "/v5/market/instruments-info", url.Values{"category": {"linear"}, "limit": {"1000"}})
+	if err != nil {
+		return nil, err
+	}
+	var out []connector.SymbolSpec
+	for _, i := range list {
+		if i.ContractType != "LinearPerpetual" || i.SettleCoin != "USDT" || i.Status != "Trading" {
+			continue
+		}
+		tick, lot := i.PriceFilter.TickSize, i.LotSizeFilter
+		if !tick.set || !lot.MinOrderQty.set || !lot.MaxOrderQty.set || !lot.QtyStep.set {
+			return nil, fmt.Errorf("Bybit gave no tick or no volume limits for %s", i.Symbol)
+		}
+		largest := lot.MaxOrderQty.Decimal
+		if lot.MaxMktOrderQty.set && lot.MaxMktOrderQty.Cmp(largest) < 0 {
+			largest = lot.MaxMktOrderQty.Decimal // the platform has one limit for every kind
+		}
+		one := connector.DecimalFromInt(1)
+		out = append(out, connector.SymbolSpec{Name: i.Symbol, Description: i.BaseCoin + " perpetual future in USDT",
+			VolumeMin: lot.MinOrderQty.Decimal, VolumeMax: largest, VolumeStep: lot.QtyStep.Decimal,
+			TickSize: tick.Decimal, TickValue: &tick.Decimal, ContractSize: &one, Digits: digits(tick.Decimal), TradeDirections: connector.Both})
+	}
+	return out, nil
+}
+
+// digits is the number of decimals of a tick.
+func digits(tick connector.Decimal) int {
+	_, after, _ := strings.Cut(tick.String(), ".")
+	return len(strings.TrimRight(after, "0"))
+}
+
+// Quotes implements connector.Connector.
+func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Quote, error) {
+	api, err := c.connected()
+	if err != nil {
+		return nil, err
+	}
+	type ticker struct {
+		Symbol               string
+		Bid1Price, Ask1Price num
+	}
+	queries := []url.Values{{"category": {"linear"}}} // all of them in one answer
+	if len(symbols) <= 3 {
+		queries = nil
+		for _, s := range symbols {
+			queries = append(queries, url.Values{"category": {"linear"}, "symbol": {s}})
+		}
+	}
+	var out []connector.Quote
+	for _, q := range queries {
+		var t struct{ List []ticker }
+		err := api.get(ctx, "/v5/market/tickers", q, &t)
+		if coded(err, 10001) && len(symbols) <= 3 {
+			continue // there is no such symbol
+		}
+		if err != nil {
+			return nil, err
+		}
+		at := api.now()
+		for _, x := range t.List {
+			if !slices.Contains(symbols, x.Symbol) {
+				continue
+			}
+			quality := connector.Fresh
+			if x.Bid1Price.price() == nil || x.Ask1Price.price() == nil {
+				quality = connector.NoData
+			}
+			out = append(out, connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality})
+		}
+	}
+	return out, nil
+}
+
+type position struct {
+	Symbol, Side                                        string
+	PositionIdx                                         int
+	Size, AvgPrice, TakeProfit, StopLoss, UnrealisedPnl num
+	OpenTime, CreatedTime                               millis
+}
+
+// positions reads positions and remembers which symbols are in hedge mode. An
+// answer for one symbol also has its empty position.
+func (c *Connector) positions(ctx context.Context, api *client, q url.Values) ([]position, error) {
+	q.Set("category", "linear")
+	q.Set("limit", "200")
+	list, err := pages[position](ctx, api, "/v5/position/list", q)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hedged := map[string]bool{}
+	if q.Has("symbol") { // it says nothing about the others
+		for s := range c.hedged {
+			hedged[s] = s != q.Get("symbol")
+		}
+	}
+	for _, p := range list {
+		hedged[p.Symbol] = hedged[p.Symbol] || p.PositionIdx != 0
+	}
+	c.hedged = hedged
+	return list, nil
+}
+
+// Positions implements connector.Connector. In hedge mode, which is not
+// supported, two positions of a symbol cannot both be told to the platform.
+func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error) {
+	api, err := c.connected()
+	if err != nil {
+		return nil, err
+	}
+	list, err := c.positions(ctx, api, url.Values{"settleCoin": {"USDT"}})
+	if err != nil {
+		return nil, err
+	}
+	out := []connector.Position{}
+	seen := map[string]bool{}
+	for _, p := range list {
+		if p.Size.IsZero() && p.Size.set {
+			continue
+		}
+		side, ok := sides[p.Side]
+		if !ok || !p.Size.set || !p.AvgPrice.set || !p.UnrealisedPnl.set {
+			return nil, fmt.Errorf("Bybit gave an incomplete position of %s", p.Symbol)
+		}
+		if seen[p.Symbol] {
+			return nil, fmt.Errorf("%s has a long and a short position (hedge mode), which this connector does not support: close one of them at Bybit", p.Symbol)
+		}
+		seen[p.Symbol] = true
+		opened := p.OpenTime
+		if opened.IsZero() {
+			opened = p.CreatedTime // the first position ever on this symbol
+		}
+		// Funding is paid from the balance at once, so no position carries any.
+		out = append(out, connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: side, Volume: p.Size.Decimal, Price: p.AvgPrice.Decimal,
+			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &p.UnrealisedPnl.Decimal, Swap: &connector.Decimal{}})
+	}
+	return out, nil
+}
+
+var sides = map[string]connector.Side{"Buy": connector.Buy, "Sell": connector.Sell}
+
+func bybitSide(s connector.Side) string {
+	if s == connector.Buy {
+		return "Buy"
+	}
+	return "Sell"
+}
+
+var intervals = map[connector.Timeframe]string{connector.M1: "1", connector.M5: "5", connector.M15: "15", connector.M30: "30", connector.H1: "60", connector.H4: "240", connector.D1: "D"}
+
+// Bars implements connector.BarsProvider: the completed bars that open in
+// [start, end), oldest first.
+func (c *Connector) Bars(ctx context.Context, symbol string, tf connector.Timeframe, start, end time.Time) ([]connector.Bar, error) {
+	api, err := c.connected()
+	if err != nil {
+		return nil, err
+	}
+	interval, ok := intervals[tf]
+	if !ok {
+		return nil, fmt.Errorf("Bybit has no bars of %s", tf)
+	}
+	const most = 1000
+	if now := api.now(); end.After(now) {
+		end = now
+	}
+	var out []connector.Bar
+	for from := start; from.Before(end); from = from.Add(most * tf.Duration()) {
+		to := from.Add(most * tf.Duration())
+		if to.After(end) {
+			to = end
+		}
+		var k struct{ List [][]string }
+		q := url.Values{"category": {"linear"}, "symbol": {symbol}, "interval": {interval}, "start": {ms(from)}, "end": {ms(to.Add(-time.Millisecond))}, "limit": {"1000"}}
+		if err := api.get(ctx, "/v5/market/kline", q, &k); err != nil {
+			return nil, err
+		}
+		for _, row := range k.List {
+			b, err := bar(row)
+			if err != nil {
+				return nil, err
+			}
+			if b.Time.Before(from) || !b.Time.Before(to) || b.Time.Add(tf.Duration()).After(api.now()) {
+				continue
+			}
+			out = append(out, b)
+		}
+	}
+	slices.SortFunc(out, func(a, b connector.Bar) int { return a.Time.Compare(b.Time) })
+	return slices.CompactFunc(out, func(a, b connector.Bar) bool { return a.Time.Equal(b.Time) }), nil
+}
+
+// bar reads start, open, high, low, close, volume and turnover.
+func bar(row []string) (connector.Bar, error) {
+	bad := errors.New("Bybit gave a bar that cannot be read")
+	if len(row) < 6 {
+		return connector.Bar{}, bad
+	}
+	var at millis
+	var n [5]connector.Decimal
+	err := at.UnmarshalJSON([]byte(row[0]))
+	for i := range n {
+		d, e := connector.ParseDecimal(row[i+1])
+		n[i], err = d, cmp.Or(err, e)
+	}
+	if err != nil || at.IsZero() {
+		return connector.Bar{}, bad
+	}
+	return connector.Bar{Time: at.Time, Open: n[0], High: n[1], Low: n[2], Close: n[3], Volume: n[4]}, nil
+}
