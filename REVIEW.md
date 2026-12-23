@@ -1,0 +1,58 @@
+# What a version must pass
+
+A version is released only when all of this is done. The pull request of the
+release holds the list with who did it and the date.
+
+## 1. Automatic, on every pull request
+
+- The rules of [`testkit`](testkit) against the fake broker, and the connector's
+  own tests.
+- Format, vet, staticcheck, govulncheck, tests with the race detector, a scan
+  for secrets.
+- The platform's own upload check on the packed zip. **It is not published yet:**
+  PerkBridge runs it by hand before a release.
+
+## 2. Two independent reviews
+
+By people or models that did not write the code. **One of them is a person.**
+Each reviewer answers every point with the file and line.
+
+1. **Outcomes.** Every order function maps a timeout, a dropped connection, a
+   5xx, an unreadable answer and "duplicate reference" to `Uncertain`, never to
+   `Rejected`. A fill comes only from the broker's own executions.
+2. **Find.** It asks the broker by reference, everywhere the order can be. It
+   uses nothing the connector remembers. A part that failed is an error.
+   `CoveredFrom` is what the search really reached. An order the broker forgot is
+   proven from the fills. The platform cannot check this point.
+3. **Hosts.** Only the login's own broker is contacted, and every host is in
+   `connector.yaml`. The user picks an address from a list and types none.
+4. **Nothing unasked.** No order, transfer, withdrawal, leverage or setting that
+   the platform did not ask for, and no second try of an order.
+5. **Closing.** Every close can only reduce. It works while the session may only
+   close.
+6. **Secrets.** No login value in an error, a log line or an address.
+7. **Numbers.** Contract size, tick, lot step and currency of three instruments
+   are compared with the broker's own page. Write down which and when.
+8. **Limits.** `rate_limit_per_second` is well below the broker's limit for one
+   address. The README says how many accounts per server were tried.
+9. **Dependencies.** Each one beyond the standard library and `connector-go` has
+   a reason.
+10. **Changes since the last version** that need an account without positions
+    are listed in the changelog.
+
+## 3. At the broker
+
+- PerkBridge's demo check, K1 to K12, with the packed zip, on our own server and
+  demo account, once per runtime image and CPU type.
+- K9 (the program is killed between order and answer) and K12 (a close while an
+  order hangs) are done by hand against the fake broker. They are recorded as
+  that and count as **not verified**.
+
+## 4. Release
+
+1. The heading `## <version>` in the changelog, and the tag
+   `<connector>/v<version>` on `main`.
+2. `tools/pack` on two machines gives the same SHA-256.
+3. PerkBridge signs the list that names the version and its SHA-256.
+
+A tag is never moved. A mistake gets a new version.
