@@ -26,8 +26,10 @@ else.
 ## Set up the account and the key
 
 1. Use a **unified trading account** in **one-way mode**, with cross or isolated
-   margin. Set the leverage at Bybit. Hedge mode on one symbol alone is only
-   found when that symbol has a position; orders on it are refused by Bybit.
+   margin. Set the leverage at Bybit. Hedge mode is not supported: positions
+   of it are shown and can be closed, nothing else. Hedge mode on one symbol
+   alone is only found when that symbol has a position; Bybit refuses orders on
+   it.
 2. Create an API key with **Contract: Orders and Positions** and read-write
    access. **Nothing under Wallet, Earn, or any other group that moves money**:
    with such a right the connector only closes positions.
@@ -53,8 +55,16 @@ orders add to it.
 - The smallest order is also a value (usually 5 USDT). Bybit refuses less.
 - Trailing stops and stops for a part of the position that you set at Bybit stay
   as they are, and the platform does not show them.
-- Orders are searched back for 7 days. An order whose answer was lost longer ago
+- Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
+- A request, also a close, is good for 5 seconds on Bybit's clock. One that is
+  held up longer is refused instead of done late.
+- Changing one stop of a position sends the other one again with its old price.
+  Both are triggered by the last price then, also one that you set at Bybit to
+  the mark price.
+- After a start the connector reads the transaction log back to the beginning of
+  the month, in steps. With thousands of trades this takes some seconds, and new
+  positions wait for it.
 - The connector asks at most 20 times a second. Bybit allows 120 per server
   address, so keep it to 5 accounts per address. More than one has not been
   tried.
@@ -70,6 +80,12 @@ with a demo account before the first release:
 - how fast an order, its executions and its log line show;
 - that `openTime` of a position changes only when it is opened again;
 - the code for "position mode does not match" and for changes that change nothing;
+- that lines of a liquidation or of automatic deleveraging have all fields. One
+  that has not stops the reading of trades, and with it new positions;
+- what Bybit does with a close above the largest market order: its documents say
+  that it splits it. The parts may have other references;
+- how an order that closes "the whole position" looks (volume 0). The connector
+  leaves it out of the open orders;
 - the numbers of three contracts against Bybit's own page.
 
 ## Tests

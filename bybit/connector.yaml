@@ -19,7 +19,7 @@ venue:
   price_unit: tick
   market_data: {mode: poll, delayed: false}
   # A demo account keeps its orders for 7 days, and one search covers 7 days.
-  history_search: {by: reference, window_days: 7, statement_source: none}
+  history_search: {by: reference, window_days: 5, statement_source: none}
   settle_margin_ms: 5000
   session: {kind: api_key, reauth_days: 0, one_session_per_login: false, daily_restart: false, needs_person_for_reauth: false, max_login_attempts: 3}
   data_quality: fresh

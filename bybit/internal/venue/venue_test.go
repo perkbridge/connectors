@@ -279,21 +279,216 @@ func TestFindReach(t *testing.T) {
 // A few executions of an order that Bybit does not list yet are not its end.
 func TestLateOrder(t *testing.T) {
 	now := time.Now()
-	one := num{connector.MustDecimal("1"), true}
-	x := fill{OrderID: "o", OrderLinkID: ref(1), Symbol: "BTCUSDT", ExecID: "x", ExecQty: one, ExecPrice: one, OrderQty: num{connector.MustDecimal("2"), true}, ExecTime: millis{now}}
-	if f, err := found(ref(1), now, now, nil, []fill{x}); err == nil {
-		t.Errorf("%+v, want an error", f)
+	n := func(s string) num { return num{connector.MustDecimal(s), true} }
+	look := func(at time.Time, orders []order, volume, leaves string) (connector.OrderState, error) {
+		s := search{ref: ref(1), now: at, byID: map[string]order{}, fills: []fill{{OrderID: "o", OrderLinkID: ref(1), Symbol: "BTCUSDT", ExecID: "x", ExecQty: n("1"), ExecPrice: n("1"), OrderQty: n(volume), LeavesQty: n(leaves), ExecTime: millis{now}}}}
+		if err := s.add(orders); err != nil {
+			return "", err
+		}
+		f, err := s.result(now)
+		if err != nil {
+			return "", err
+		}
+		return f.Orders[0].State, nil
 	}
-	if f, err := found(ref(1), now, now.Add(time.Hour), nil, []fill{x}); err != nil || f.Orders[0].State != connector.StateCancelled {
-		t.Errorf("%+v, %v", f, err)
+	if s, err := look(now, nil, "2", "1"); err == nil {
+		t.Errorf("%s, want an error", s)
 	}
-	x.OrderQty = one
-	if f, err := found(ref(1), now, now, nil, []fill{x}); err != nil || f.Orders[0].State != connector.StateFilled {
-		t.Errorf("%+v, %v", f, err)
+	if s, err := look(now.Add(time.Hour), nil, "2", "1"); err != nil || s != connector.StateCancelled {
+		t.Errorf("%s, %v", s, err)
 	}
-	o := order{OrderID: "o", OrderLinkID: ref(1), OrderStatus: "Filled", CumExecQty: num{connector.MustDecimal("2"), true}}
-	if f, err := found(ref(1), now, now, []order{o}, []fill{x}); err == nil {
-		t.Errorf("an order with half its executions: %+v, want an error", f)
+	if s, err := look(now.Add(time.Hour), nil, "3", "1"); err == nil {
+		t.Errorf("%s though an execution is missing", s)
+	}
+	if s, err := look(now, nil, "1", "0"); err != nil || s != connector.StateFilled {
+		t.Errorf("%s, %v", s, err)
+	}
+	if s, err := look(now, []order{{OrderID: "o", OrderLinkID: ref(1), OrderStatus: "Filled", CumExecQty: n("2"), CreatedTime: millis{now}}}, "2", "1"); err == nil {
+		t.Errorf("an order with half its executions: %s, want an error", s)
+	}
+}
+
+// An order that filled in part long before the search is found with all of it,
+// also when Bybit forgot the order.
+func TestFindEarlierPart(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		r, f := build(t)
+		connect(t, r, live)
+		o := testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Limit, Price: number("50000"), Volume: connector.MustDecimal("0.03")}
+		if _, err := f.b.Submit(o); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.b.FillPart(ref(1), connector.MustDecimal("0.01")); err != nil {
+			t.Fatal(err)
+		}
+		f.b.Age(20 * 24 * time.Hour)
+		f.b.SetPrice("BTCUSDT", connector.MustDecimal("49999"), connector.MustDecimal("49999.1"))
+		f.b.Age(time.Hour)
+		want := connector.StateFilled
+		if forgotten {
+			f.b.ForgetOrders()
+			want = connector.StateCancelled // the fake then says that it was for more
+		}
+		got, err := r.Connector.Find(t.Context(), ref(1), time.Now().Add(-5*24*time.Hour))
+		if err != nil || len(got.Orders) != 1 || got.Orders[0].State != want || len(got.Orders[0].Executions) != 2 {
+			t.Errorf("%+v, %v", got, err)
+		}
+	}
+}
+
+// After a restart Bybit lists only open orders; what ended is in the history.
+func TestFindInHistory(t *testing.T) {
+	r, f := build(t)
+	f.noLately = true
+	connect(t, r, live)
+	for n, end := range []func(id string) error{f.b.Cancel, func(string) error {
+		f.b.SetPrice("BTCUSDT", connector.MustDecimal("49999"), connector.MustDecimal("49999.1"))
+		return nil
+	}} {
+		o, err := f.b.Submit(testkit.Order{Reference: ref(n), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Limit, Price: number("50000"), Volume: connector.MustDecimal("0.03")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := end(o.ID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.Connector.Find(t.Context(), ref(n), time.Now().Add(-time.Hour))
+		if want := []connector.OrderState{connector.StateCancelled, connector.StateFilled}[n]; err != nil || len(got.Orders) != 1 || got.Orders[0].State != want {
+			t.Errorf("%+v, %v, want %s", got, err, want)
+		}
+	}
+}
+
+// hold opens a position of another tool.
+func hold(t *testing.T, b *testkit.Broker, symbol string, side connector.Side) {
+	t.Helper()
+	if _, err := b.Submit(testkit.Order{Symbol: symbol, Side: side, Kind: connector.Market, Volume: connector.MustDecimal("0.02")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Hedge mode is not supported, but both positions of a symbol are seen, and
+// each can be closed and protected.
+func TestBothLegs(t *testing.T) {
+	r, f := build(t)
+	r.Broker.SetKey(testkit.Key{Hedge: true})
+	f.short = testkit.NewBroker(testkit.Options{Balance: connector.MustDecimal("10000"), Instruments: f.b.Instruments()})
+	for range 1000 { // its ids are others
+		f.short.Move(connector.Deposit, "", connector.MustDecimal("1"))
+	}
+	hold(t, f.b, "ETHUSDT", connector.Buy)
+	hold(t, f.short, "ETHUSDT", connector.Sell)
+	if s := connect(t, r, live); s.CloseOnly != connector.AccountMode {
+		t.Fatalf("%+v", s)
+	}
+	ps, err := r.Connector.Positions(t.Context())
+	if err != nil || len(ps) != 2 || ps[0].ID != "ETHUSDT" || ps[1].ID != "ETHUSDT:short" || ps[1].Side != connector.Sell {
+		t.Fatalf("%+v, %v", ps, err)
+	}
+	// A look at another symbol does not change what is known of this one.
+	m := r.Connector.(connector.Modifier)
+	m.Modify(t.Context(), connector.ModifyRequest{TargetKind: connector.TargetPosition, TargetID: "BTCUSDT", SL: number("50000")})
+	m.Modify(t.Context(), connector.ModifyRequest{TargetKind: connector.TargetPosition, TargetID: "ETHUSDT:short", SL: number("3500")})
+	if p := f.short.Positions()[0]; p.SL == nil || f.b.Positions()[0].SL != nil {
+		t.Errorf("the stop went to the wrong position: %+v", p)
+	}
+	for n, p := range slices.Backward(ps) {
+		o := r.Connector.Close(t.Context(), connector.CloseRequest{Reference: ref(n), Symbol: p.Symbol, Side: p.Side, Volume: p.Volume})
+		if o.Status() != "filled" {
+			t.Errorf("%s: %s %s", p.ID, o.Status(), o.Text())
+		}
+	}
+	if ps, err = r.Connector.Positions(t.Context()); err != nil || len(ps) != 0 {
+		t.Errorf("%+v, %v", ps, err)
+	}
+}
+
+// A symbol without hedge mode stays so when another one is read.
+func TestOneWayStays(t *testing.T) {
+	r, f := build(t)
+	hold(t, f.b, "ETHUSDT", connector.Buy)
+	connect(t, r, live)
+	if _, err := r.Connector.Positions(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	r.Connector.(connector.Modifier).Modify(t.Context(), connector.ModifyRequest{TargetKind: connector.TargetPosition, TargetID: "BTCUSDT", SL: number("50000")})
+	if o := r.Connector.Close(t.Context(), connector.CloseRequest{Reference: ref(1), Symbol: "ETHUSDT", Side: connector.Buy, Volume: connector.MustDecimal("0.02")}); o.Status() != "filled" {
+		t.Errorf("%s %s", o.Status(), o.Text())
+	}
+}
+
+// The platform gives a read of the history two seconds and asks again. A month
+// with many trades on a slow connection must be there after a few tries, and
+// then every read is quick.
+func TestHistoryInTime(t *testing.T) {
+	r, f := build(t)
+	r.Env.RateBudget = 20
+	connect(t, r, live)
+	const n = 1200
+	for i := range n {
+		if _, err := r.Broker.Submit(testkit.Order{Symbol: "BTCUSDT", Side: []connector.Side{connector.Buy, connector.Sell}[i%2], Kind: connector.Market, Volume: connector.MustDecimal("0.001")}); err != nil {
+			t.Fatal(err)
+		}
+		if i%100 == 99 {
+			r.Broker.Move(connector.Interest, "BTCUSDT", connector.MustDecimal("-0.01"))
+			r.Broker.Age(8 * time.Hour) // all in one week: more than one read can take
+		}
+	}
+	f.slow = 150 * time.Millisecond
+	since := time.Now().Add(-30 * 24 * time.Hour)
+	read := func() (deals, ops int, err error) {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		cursor, more := "", true
+		for more {
+			p, err := r.Connector.Deals(ctx, since, cursor)
+			if err != nil {
+				return 0, 0, err
+			}
+			deals, cursor, more = deals+len(p.Deals), p.NextCursor, p.HasMore
+		}
+		b, err := r.Connector.(connector.BalanceOpsProvider).BalanceOps(ctx, since)
+		return deals, len(b.Ops), err
+	}
+	tries := 1
+	deals, ops, err := read()
+	for ; err != nil && tries < 6; tries++ {
+		deals, ops, err = read()
+	}
+	if err != nil || deals != n || ops != n/100 {
+		t.Fatalf("after %d tries: %d deals, %d operations, %v", tries, deals, ops, err)
+	}
+	start := time.Now()
+	r.Broker.Move(connector.Deposit, "", connector.MustDecimal("5"))
+	hold(t, r.Broker, "BTCUSDT", connector.Buy)
+	if deals, ops, err = read(); err != nil || deals != n+1 || ops != n/100+1 || time.Since(start) > time.Second {
+		t.Errorf("the next read: %d deals, %d operations, %s, %v", deals, ops, time.Since(start), err)
+	}
+}
+
+// An account without an answer about its USDT has no balance of zero.
+func TestNoBalance(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	r.Server.Inject(testkit.Fault{Path: "/v5/account/wallet-balance", Before: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","coin":[]}]}}`)
+	}})
+	if a, err := r.Connector.Account(t.Context()); err == nil {
+		t.Errorf("%+v, want an error", a)
+	}
+}
+
+// What Bybit's own liquidation did is a deal too.
+func TestLiquidation(t *testing.T) {
+	for _, kind := range []string{"LIQUIDATION", "ADL"} {
+		var e entry
+		if err := json.Unmarshal([]byte(`{"id":"1","type":"`+kind+`","category":"linear","symbol":"BTCUSDT","side":"Sell","qty":"1","size":"0","tradeId":"x","tradePrice":"1","fee":"0.1","cashFlow":"-5","change":"-5.1","transactionTime":"1700000000000"}`), &e); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := deal(e); !e.trade() || err != nil || d.Entry != connector.EntryOut || d.Profit.String() != "-5" {
+			t.Errorf("%s: %+v, %v", kind, d, err)
+		}
 	}
 }
 
@@ -301,7 +496,7 @@ func TestStatusOfErrors(t *testing.T) {
 	for _, c := range []struct {
 		code int
 		want string
-	}{{10000, "uncertain"}, {10016, "uncertain"}, {110079, "uncertain"}, {110072, "uncertain"}, {10014, "uncertain"}, {170146, "uncertain"}, {4242, "uncertain"},
+	}{{10006, "rejected"}, {10000, "uncertain"}, {10016, "uncertain"}, {110079, "uncertain"}, {110072, "uncertain"}, {10014, "uncertain"}, {170146, "uncertain"}, {4242, "uncertain"},
 		{110007, "rejected"}, {110001, "rejected"}, {10001, "rejected"}, {10005, "rejected"}, {110094, "rejected"}} {
 		r, _ := build(t)
 		connect(t, r, live)

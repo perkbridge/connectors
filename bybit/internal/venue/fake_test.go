@@ -37,6 +37,34 @@ type fake struct {
 	noKeyInfo bool
 	wallet    map[string][]string // more rights of the key
 	margin    string
+	// short is where short positions are in hedge mode, once a test adds one.
+	short *testkit.Broker
+	// noLately: the list of open orders shows none that ended, as after a
+	// restart of Bybit's.
+	noLately bool
+	// slow is how long every answer takes.
+	slow time.Duration
+}
+
+func (f *fake) brokers() []*testkit.Broker {
+	if f.short == nil {
+		return []*testkit.Broker{f.b}
+	}
+	return []*testkit.Broker{f.b, f.short}
+}
+
+func (f *fake) allOrders() (out []testkit.Order) {
+	for _, b := range f.brokers() {
+		out = append(out, b.Orders()...)
+	}
+	return out
+}
+
+func (f *fake) allFills() (out []testkit.Fill) {
+	for _, b := range f.brokers() {
+		out = append(out, b.Fills()...)
+	}
+	return out
 }
 
 func newFake(b *testkit.Broker) *fake {
@@ -62,7 +90,10 @@ func newFake(b *testkit.Broker) *fake {
 	return f
 }
 
-func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) { f.mux.ServeHTTP(w, r) }
+func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	time.Sleep(f.slow)
+	f.mux.ServeHTTP(w, r)
+}
 
 type dict = map[string]any
 
@@ -285,13 +316,15 @@ func (f *fake) positions(q url.Values) (any, error) {
 		return nil, bad("symbol or settleCoin")
 	}
 	all := []dict{}
-	for _, p := range f.b.Positions() {
-		if s := q.Get("symbol"); s != "" && s != p.Symbol {
-			continue
+	for _, b := range f.brokers() {
+		for _, p := range b.Positions() {
+			if s := q.Get("symbol"); s != "" && s != p.Symbol {
+				continue
+			}
+			profit := b.Profit(p.Symbol)
+			all = append(all, dict{"symbol": p.Symbol, "side": bybitSide(p.Side), "positionIdx": f.index(p.Side), "size": p.Volume.String(), "avgPrice": p.Price.String(),
+				"stopLoss": text(p.SL), "takeProfit": text(p.TP), "unrealisedPnl": profit.String(), "openTime": p.Opened.UnixMilli(), "createdTime": "1600000000000"})
 		}
-		profit := f.b.Profit(p.Symbol)
-		all = append(all, dict{"symbol": p.Symbol, "side": bybitSide(p.Side), "positionIdx": f.index(p.Side), "size": p.Volume.String(), "avgPrice": p.Price.String(),
-			"stopLoss": text(p.SL), "takeProfit": text(p.TP), "unrealisedPnl": profit.String(), "openTime": p.Opened.UnixMilli(), "createdTime": "1600000000000"})
 	}
 	if s := q.Get("symbol"); s != "" && len(all) == 0 { // the empty one is there too
 		for _, side := range []connector.Side{connector.Buy, connector.Sell} {
@@ -351,8 +384,8 @@ func (f *fake) open(q url.Values) (any, error) {
 		return nil, bad("symbol, settleCoin or baseCoin")
 	}
 	all := []dict{}
-	for _, o := range slices.Backward(f.b.Orders()) {
-		lately := f.b.Now().Sub(o.Updated) < time.Hour
+	for _, o := range slices.Backward(f.allOrders()) {
+		lately := !f.noLately && f.b.Now().Sub(o.Updated) < time.Hour
 		switch {
 		case id != "" && o.ID != id, id == "" && ref != "" && o.Reference != ref:
 		case o.State == connector.StateWorking, (id != "" || ref != "") && lately:
@@ -381,7 +414,7 @@ func (f *fake) history(q url.Values) (any, error) {
 	}
 	want := strings.Split(q.Get("orderStatus"), ",")
 	all := []dict{}
-	for _, o := range slices.Backward(f.b.Orders()) {
+	for _, o := range slices.Backward(f.allOrders()) {
 		s := status(o)
 		ended := s == "Cancelled" || s == "Rejected"
 		at := o.Created.UnixMilli()
@@ -400,25 +433,26 @@ func (f *fake) fills(q url.Values) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	volume := map[string]connector.Decimal{}
-	for _, x := range f.b.Fills() {
-		volume[x.OrderID] = x.Volume // of an order that is forgotten: not known here
-	}
-	for _, o := range f.b.Orders() {
-		volume[o.ID] = o.Volume
+	type want struct{ volume, filled *big.Rat }
+	orders := map[string]*want{}
+	for _, o := range f.allOrders() {
+		orders[o.ID] = &want{volume: o.Volume.Rat(), filled: new(big.Rat)}
 	}
 	all := []dict{}
-	for _, x := range slices.Backward(f.b.Fills()) {
+	for _, x := range f.allFills() {
+		o := orders[x.OrderID]
+		if o == nil { // the order is forgotten; it was for more
+			o = &want{big.NewRat(999, 1), new(big.Rat)}
+			orders[x.OrderID] = o
+		}
+		o.filled.Add(o.filled, x.Volume.Rat())
 		if at := x.Time.UnixMilli(); at < from || at > to || q.Get("orderLinkId") != "" && x.Reference != q.Get("orderLinkId") {
 			continue
 		}
-		size := volume[x.OrderID]
-		if !slices.ContainsFunc(f.b.Orders(), func(o testkit.Order) bool { return o.ID == x.OrderID }) {
-			size = connector.MustDecimal("999") // it was for more
-		}
 		all = append(all, dict{"symbol": x.Symbol, "orderId": x.OrderID, "orderLinkId": x.Reference, "side": bybitSide(x.Side), "execId": x.ID, "execType": "Trade",
-			"execPrice": x.Price.String(), "execQty": x.Volume.String(), "orderQty": size.String(), "execFee": x.Fee.String(), "execTime": ms(x.Time)})
+			"execPrice": x.Price.String(), "execQty": x.Volume.String(), "orderQty": o.volume.FloatString(8), "leavesQty": new(big.Rat).Sub(o.volume, o.filled).FloatString(8), "execFee": x.Fee.String(), "execTime": ms(x.Time)})
 	}
+	slices.Reverse(all)
 	return page(q, all, 50, 100)
 }
 
@@ -447,8 +481,9 @@ func (f *fake) log(q url.Values) (any, error) {
 		lines = append(lines, line{x.Time, dict{"id": "log-" + x.ID, "symbol": x.Symbol, "category": "linear", "side": bybitSide(x.Side), "type": "TRADE", "currency": "USDT", "tradeId": x.ID, "orderId": x.OrderID, "orderLinkId": x.Reference,
 			"qty": x.Volume.String(), "size": s.FloatString(8), "tradePrice": x.Price.String(), "fee": x.Fee.String(), "cashFlow": x.Profit.String(), "funding": "", "change": "1"}})
 	}
-	for _, m := range f.b.Movements() {
-		d := dict{"id": m.ID, "symbol": m.Symbol, "category": "", "side": "None", "type": "TRANSFER_IN", "currency": "USDT", "tradeId": "", "qty": "", "size": "", "tradePrice": "", "fee": "", "cashFlow": m.Amount.String(), "change": m.Amount.String()}
+	for n, m := range f.b.Movements() {
+		// An id is not unique, also in Bybit's documents.
+		d := dict{"id": "log-X" + strconv.Itoa(100000+n%7), "symbol": m.Symbol, "category": "", "side": "None", "type": "TRANSFER_IN", "currency": "USDT", "tradeId": "", "qty": "", "size": "", "tradePrice": "", "fee": "", "cashFlow": m.Amount.String(), "change": m.Amount.String()}
 		switch m.Kind {
 		case connector.Withdrawal:
 			d["type"] = "TRANSFER_OUT"
@@ -515,7 +550,11 @@ func (f *fake) create(read func(any) error) error {
 	default:
 		return bad("orderType or timeInForce")
 	}
-	_, err := f.b.Submit(o)
+	broker := f.b
+	if f.short != nil && b.PositionIdx == 2 {
+		broker = f.short
+	}
+	_, err := broker.Submit(o)
 	return err
 }
 
@@ -542,7 +581,7 @@ func (f *fake) amend(read func(any) error) error {
 }
 
 func (f *fake) find(symbol, id string) (testkit.Order, error) {
-	for _, o := range f.b.Orders() {
+	for _, o := range f.allOrders() {
 		if o.ID == id && o.Symbol == symbol {
 			return o, nil
 		}
@@ -583,7 +622,11 @@ func (f *fake) stops(read func(any) error) error {
 	if c.TP == nil {
 		c.TP = &zero
 	}
-	err := f.b.SetStops(b.Symbol, c)
+	broker := f.b
+	if f.short != nil && *b.PositionIdx == 2 {
+		broker = f.short
+	}
+	err := broker.SetStops(b.Symbol, c)
 	if errors.Is(err, testkit.NoChange) {
 		return &apiError{34040, "not modified"}
 	}

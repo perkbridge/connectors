@@ -39,6 +39,7 @@ type client struct {
 	key    connector.Secret
 	secret connector.Secret
 	pace   *pacer
+	log    *ledger
 
 	mu     sync.Mutex
 	offset time.Duration // Bybit's clock minus ours
@@ -60,14 +61,15 @@ func coded(err error, codes ...int) bool {
 // refusal returns the error when Bybit said for certain that it did not do what
 // was asked. Every code that is not known to mean that is unclear, such as
 // 10000 (timeout), 10016 (internal error), 110079 (being processed) and
-// 110072 (the reference exists: the order may be ours).
+// 110072 (the reference exists: the order may be ours). 10006 is a request that
+// was one too many.
 func refusal(err error) *apiError {
 	var e *apiError
 	if !errors.As(err, &e) {
 		return nil
 	}
 	validation := e.code >= 110001 && e.code <= 110199 && e.code != 110072 && e.code != 110079
-	if validation || slices.Contains([]int{10001, 10002, 10003, 10004, 10005, 10007, 10008, 10009, 10010, 10017, 10024, 10027, 10028, 10029, 33004}, e.code) {
+	if validation || slices.Contains([]int{10001, 10002, 10003, 10004, 10005, 10006, 10007, 10008, 10009, 10010, 10017, 10024, 10027, 10028, 10029, 33004}, e.code) {
 		return e
 	}
 	return nil
@@ -182,7 +184,11 @@ func (c *client) call(ctx context.Context, method, path, query string, body []by
 	switch *e.RetCode {
 	case 0:
 	case 10006, 10018:
-		return limited(ctx, c.reset(res))
+		err := limited(ctx, c.reset(res))
+		if method == http.MethodPost {
+			err = &apiError{*e.RetCode, e.RetMsg} // the reader of a list needs the pause, an order the refusal
+		}
+		return err
 	default:
 		return &apiError{*e.RetCode, e.RetMsg}
 	}
@@ -228,7 +234,7 @@ func (c *client) sync(sent, theirs time.Time) {
 }
 
 // pages reads a whole list. Bybit also gives a cursor with the last page; the
-// page after it is empty.
+// page after it is empty. Nothing says that a short page is the last one.
 func pages[T any](ctx context.Context, c *client, path string, q url.Values) ([]T, error) {
 	all, more, err := somePages[T](ctx, c, path, q, maxPages)
 	if err == nil && more {

@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/perkbridge/connector-go/connector"
@@ -40,9 +41,9 @@ var states = map[string]connector.OrderState{
 
 // fill is one execution of an order.
 type fill struct {
-	OrderID, OrderLinkID, Symbol, ExecID string
-	ExecQty, ExecPrice, OrderQty         num
-	ExecTime                             millis
+	OrderID, OrderLinkID, Symbol, ExecID    string
+	ExecQty, ExecPrice, OrderQty, LeavesQty num
+	ExecTime                                millis
 }
 
 // protective are the orders that Bybit makes from a position's stop loss and
@@ -66,6 +67,9 @@ func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
 		state, known := states[o.OrderStatus]
 		if known && state != connector.StateWorking || slices.Contains(protective, o.StopOrderType) || pending[o.OrderID].symbol != "" {
 			continue // finished, a position's own stop, or moved to the next page while we read
+		}
+		if o.Qty.set && o.Qty.IsZero() {
+			continue // it closes the whole position, whatever that is: a stop of the position too
 		}
 		p, err := pendingOrder(o)
 		if err != nil {
@@ -347,86 +351,129 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 
 var errMoving = errors.New("Bybit's orders and executions do not agree yet")
 
-func find(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, error) {
-	end := api.now().Add(time.Minute)
-	var fills []fill
-	var windows []url.Values
-	for from := since; from.Before(end); from = from.Add(week) {
-		to := from.Add(week)
-		if to.After(end) {
-			to = end
+// window is a part of the history that one request can ask for.
+type window struct{ from, to time.Time }
+
+func windows(from, to time.Time) (out []window) {
+	for ; from.Before(to); from = from.Add(week) {
+		w := window{from, from.Add(week)}
+		if w.to.After(to) {
+			w.to = to
 		}
-		some, err := readFills(ctx, api, ref, from, to)
-		if err != nil {
-			return connector.Found{}, err
-		}
-		fills = append(fills, some...)
-		windows = append(windows, url.Values{"startTime": {ms(from)}, "endTime": {ms(to)}})
+		out = append(out, w)
 	}
-	var orders []order
-	read := func(path string, q url.Values) error {
+	return out
+}
+
+func find(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, error) {
+	s := search{ref: ref, now: api.now(), byID: map[string]order{}}
+	fills := func(from, to time.Time) error {
+		for _, w := range windows(from, to) {
+			some, err := readFills(ctx, api, ref, w.from, w.to)
+			if err != nil {
+				return err
+			}
+			s.fills = append(s.fills, some...)
+		}
+		return nil
+	}
+	orders := func(path string, q url.Values) error {
 		q.Set("category", "linear")
 		q.Set("orderLinkId", ref)
 		q.Set("limit", "50")
 		some, err := pages[order](ctx, api, path, q)
-		orders = append(orders, some...)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.add(some)
 	}
-	if err := read(pathOpen, url.Values{}); err != nil {
+	end := s.now.Add(time.Minute)
+	if err := fills(since, end); err != nil {
 		return connector.Found{}, err
 	}
-	for _, w := range windows {
-		if err := read(pathHistory, w); err != nil {
+	if err := orders(pathOpen, url.Values{}); err != nil {
+		return connector.Found{}, err
+	}
+	for _, w := range windows(since, end) {
+		q := url.Values{"startTime": {ms(w.from)}, "endTime": {ms(w.to)}}
+		if err := orders(pathHistory, q); err != nil {
 			return connector.Found{}, err
 		}
 		// Without this Bybit leaves out what was cancelled or rejected.
-		w.Set("orderStatus", "Cancelled,Rejected,Deactivated")
-		if err := read(pathHistory, w); err != nil {
+		q.Set("orderStatus", "Cancelled,Rejected,Deactivated")
+		if err := orders(pathHistory, q); err != nil {
 			return connector.Found{}, err
 		}
 	}
-	return found(ref, since, api.now(), orders, fills)
+	f, err := s.result(since)
+	// An order can have filled in part before the search begins.
+	for from := since; errors.Is(err, errEarlier) && s.now.Sub(from) < 13*week; {
+		older := from.Add(-week)
+		if err := fills(older, from.Add(-time.Millisecond)); err != nil {
+			return connector.Found{}, err
+		}
+		from = older
+		f, err = s.result(since)
+	}
+	return f, err
 }
 
-func found(ref string, since, now time.Time, orders []order, fills []fill) (connector.Found, error) {
-	f := connector.Found{CoveredFrom: since}
-	byID := map[string]order{}
-	var ids []string
+var errEarlier = errors.New("Bybit does not show all executions of the order")
+
+// search is what Bybit said about one reference.
+type search struct {
+	ref   string
+	now   time.Time
+	fills []fill
+	byID  map[string]order
+	ids   []string
+}
+
+func (s *search) add(orders []order) error {
 	for _, o := range orders {
-		if _, known := states[o.OrderStatus]; !known || o.OrderLinkID != ref || o.OrderID == "" || !o.CumExecQty.set {
-			return connector.Found{}, fmt.Errorf("Bybit gave an order that this connector cannot read (state %q)", o.OrderStatus)
+		if _, known := states[o.OrderStatus]; !known || o.OrderLinkID != s.ref || o.OrderID == "" || !o.CumExecQty.set {
+			return fmt.Errorf("Bybit gave an order that this connector cannot read (state %q)", o.OrderStatus)
 		}
-		old, seen := byID[o.OrderID]
+		old, seen := s.byID[o.OrderID]
 		if !seen {
-			ids = append(ids, o.OrderID)
+			s.ids = append(s.ids, o.OrderID)
 		}
 		if !seen || states[old.OrderStatus] == connector.StateWorking {
-			byID[o.OrderID] = o // an end is final
+			s.byID[o.OrderID] = o // an end is final
 		}
 	}
-	for _, x := range fills {
-		if x.OrderLinkID != ref {
+	return nil
+}
+
+func (s *search) result(since time.Time) (connector.Found, error) {
+	f := connector.Found{CoveredFrom: since}
+	ids := slices.Clone(s.ids)
+	for _, x := range s.fills {
+		if x.OrderLinkID != s.ref {
 			return connector.Found{}, errors.New("Bybit gave an execution of another order")
 		}
-		if _, seen := byID[x.OrderID]; !seen && !slices.Contains(ids, x.OrderID) {
+		if !slices.Contains(ids, x.OrderID) {
 			ids = append(ids, x.OrderID)
 		}
 	}
 	for _, id := range ids {
-		xs, err := executions(fills, id)
+		xs, err := executions(s.fills, id)
 		if err != nil {
 			return connector.Found{}, err
 		}
-		r := connector.FoundOrder{ID: id, Reference: ref, Executions: xs}
-		if o, ok := byID[id]; ok {
+		r := connector.FoundOrder{ID: id, Reference: s.ref, Executions: xs}
+		if o, ok := s.byID[id]; ok {
 			r.State, r.Message = states[o.OrderStatus], o.RejectReason
-			if sum(xs).Cmp(o.CumExecQty.Rat()) != 0 {
+			switch d := sum(xs).Cmp(o.CumExecQty.Rat()); {
+			case d < 0 && o.CreatedTime.Before(since):
+				return connector.Found{}, errEarlier
+			case d != 0:
 				return connector.Found{}, errMoving
 			}
-		} else if r.State, err = forgotten(fills, id, xs, now); err != nil {
+		} else if r.State, err = s.forgotten(id, xs); err != nil {
 			return connector.Found{}, err
 		}
-		for _, x := range fills {
+		for _, x := range s.fills {
 			if x.OrderID == id && !slices.Contains(r.PositionIDs, x.Symbol) {
 				r.PositionIDs = append(r.PositionIDs, x.Symbol)
 			}
@@ -438,15 +485,31 @@ func found(ref string, since, now time.Time, orders []order, fills []fill) (conn
 
 // forgotten is the state of an order of which only executions are left. An open
 // order would have been listed, so this one ended; Bybit forgets a cancelled
-// order after a day.
-func forgotten(fills []fill, id string, xs []connector.Execution, now time.Time) (connector.OrderState, error) {
-	for _, x := range fills {
-		if x.OrderID == id && x.OrderQty.set && sum(xs).Cmp(x.OrderQty.Rat()) == 0 {
-			return connector.StateFilled, nil
+// order after a day. The executions tell what the order was for and what was
+// still open after each of them.
+func (s *search) forgotten(id string, xs []connector.Execution) (connector.OrderState, error) {
+	var volume, open num
+	for _, x := range s.fills {
+		if x.OrderID != id {
+			continue
 		}
+		if !x.OrderQty.set || !x.LeavesQty.set {
+			return "", errors.New("Bybit gave an execution without the volume of its order")
+		}
+		if !open.set || x.LeavesQty.Cmp(open.Decimal) < 0 {
+			open = x.LeavesQty
+		}
+		volume = x.OrderQty
+	}
+	filled := sum(xs)
+	if filled.Cmp(volume.Rat()) == 0 {
+		return connector.StateFilled, nil
+	}
+	if filled.Add(filled, open.Rat()).Cmp(volume.Rat()) != 0 {
+		return "", errEarlier
 	}
 	for _, x := range xs {
-		if now.Sub(x.Time) < 10*time.Minute {
+		if s.now.Sub(x.Time) < 10*time.Minute {
 			return "", errMoving // Bybit is late with the order, not done with it
 		}
 	}
@@ -541,14 +604,15 @@ func (c *Connector) Modify(ctx context.Context, r connector.ModifyRequest) conne
 
 // moveStops sets the stops of a whole position. It always sends both: Bybit does
 // not document what becomes of one that is left out.
-func (c *Connector) moveStops(ctx context.Context, api *client, symbol string, sl, tp *connector.Decimal) connector.Outcome {
+func (c *Connector) moveStops(ctx context.Context, api *client, id string, sl, tp *connector.Decimal) connector.Outcome {
+	symbol := strings.TrimSuffix(id, shortLeg)
 	list, err := c.positions(ctx, api, url.Values{"symbol": {symbol}})
 	if err != nil {
 		return notSent(err)
 	}
-	list = slices.DeleteFunc(list, func(p position) bool { return p.Symbol != symbol || p.Size.IsZero() })
+	list = slices.DeleteFunc(list, func(p position) bool { return p.id() != id || p.Size.IsZero() })
 	if len(list) != 1 {
-		return notSent(fmt.Errorf("Bybit has %d positions of %s", len(list), symbol))
+		return notSent(fmt.Errorf("Bybit has %d positions %s", len(list), id))
 	}
 	p := list[0]
 	if sl == nil {

@@ -80,7 +80,7 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	if key.Empty() || secret.Empty() || uid == "" {
 		return connector.Session{}, errors.New("the login needs the UID, the API key and the API secret")
 	}
-	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget)}
+	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger()}
 	c.mu.Lock()
 	c.api, c.uid, c.session, c.trading = api, uid, connector.Session{State: connector.Restarting}, false
 	c.hedged, c.pending = nil, nil
@@ -275,8 +275,10 @@ func (c *Connector) Account(ctx context.Context) (connector.Account, error) {
 			return connector.Account{}, err
 		}
 		a.Balance, a.Equity, a.Margin = coin.WalletBalance.Decimal, coin.Equity.Decimal, margin
+		return a, nil
 	}
-	return a, nil // an account that never had USDT has none
+	// Never zero: that would look like a lost account.
+	return connector.Account{}, errors.New("Bybit gave no balance in USDT")
 }
 
 // Symbols implements connector.Connector: the USDT perpetual futures that trade.
@@ -383,8 +385,8 @@ func (c *Connector) positions(ctx context.Context, api *client, q url.Values) ([
 	defer c.mu.Unlock()
 	hedged := map[string]bool{}
 	if q.Has("symbol") { // it says nothing about the others
-		for s := range c.hedged {
-			hedged[s] = s != q.Get("symbol")
+		for s, h := range c.hedged {
+			hedged[s] = h && s != q.Get("symbol")
 		}
 	}
 	for _, p := range list {
@@ -394,8 +396,18 @@ func (c *Connector) positions(ctx context.Context, api *client, q url.Values) ([
 	return list, nil
 }
 
-// Positions implements connector.Connector. In hedge mode, which is not
-// supported, two positions of a symbol cannot both be told to the platform.
+// shortLeg marks the id of a short position in hedge mode. That mode is not
+// supported, but the platform must see and close what is open.
+const shortLeg = ":short"
+
+func (p position) id() string {
+	if p.PositionIdx == 2 {
+		return p.Symbol + shortLeg
+	}
+	return p.Symbol
+}
+
+// Positions implements connector.Connector.
 func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error) {
 	api, err := c.connected()
 	if err != nil {
@@ -415,16 +427,16 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 		if !ok || !p.Size.set || !p.AvgPrice.set || !p.UnrealisedPnl.set {
 			return nil, fmt.Errorf("Bybit gave an incomplete position of %s", p.Symbol)
 		}
-		if seen[p.Symbol] {
-			return nil, fmt.Errorf("%s has a long and a short position (hedge mode), which this connector does not support: close one of them at Bybit", p.Symbol)
+		if seen[p.id()] {
+			continue // moved to the next page while we read
 		}
-		seen[p.Symbol] = true
+		seen[p.id()] = true
 		opened := p.OpenTime
 		if opened.IsZero() {
 			opened = p.CreatedTime // the first position ever on this symbol
 		}
 		// Funding is paid from the balance at once, so no position carries any.
-		out = append(out, connector.Position{ID: p.Symbol, Symbol: p.Symbol, Side: side, Volume: p.Size.Decimal, Price: p.AvgPrice.Decimal,
+		out = append(out, connector.Position{ID: p.id(), Symbol: p.Symbol, Side: side, Volume: p.Size.Decimal, Price: p.AvgPrice.Decimal,
 			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &p.UnrealisedPnl.Decimal, Swap: &connector.Decimal{}})
 	}
 	return out, nil
