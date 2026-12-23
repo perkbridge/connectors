@@ -86,6 +86,7 @@ type Bugs struct {
 	DealsSkipTooMany     bool
 	PositionWithoutSwap  bool
 	OpsShareID           bool
+	QuoteTimeOfCall      bool
 	OpsIDIsPlace         bool
 	OpsCoverEverything   bool
 }
@@ -100,6 +101,7 @@ type Connector struct {
 	offset time.Duration // the broker's clock minus ours
 	state  connector.SessionState
 	close  connector.CloseOnlyReason
+	quotes map[string]connector.Quote // the last ones: their time is that of the last change
 }
 
 var (
@@ -110,7 +112,7 @@ var (
 
 // New returns a connector that talks through t.
 func New(t http.RoundTripper, b Bugs) *Connector {
-	return &Connector{http: &http.Client{Transport: t}, bugs: b, state: connector.Restarting}
+	return &Connector{http: &http.Client{Transport: t}, bugs: b, state: connector.Restarting, quotes: map[string]connector.Quote{}}
 }
 
 // refused is the broker's own "no": it did nothing.
@@ -314,9 +316,16 @@ func (c *Connector) Symbols(ctx context.Context) ([]connector.SymbolSpec, error)
 func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Quote, error) {
 	in, err := all[testkit.Instrument](ctx, c, "/instruments", nil)
 	var out []connector.Quote
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, i := range in {
 		if slices.Contains(symbols, i.Symbol) {
-			out = append(out, connector.Quote{Symbol: i.Symbol, Bid: i.Bid, Ask: i.Ask, Time: time.Now(), DataQuality: connector.Fresh})
+			q := connector.Quote{Symbol: i.Symbol, Bid: i.Bid, Ask: i.Ask, Time: time.Now(), DataQuality: connector.Fresh}
+			if old, ok := c.quotes[i.Symbol]; ok && old.Bid.Equal(q.Bid) && old.Ask.Equal(q.Ask) && !c.bugs.QuoteTimeOfCall {
+				q.Time = old.Time
+			}
+			c.quotes[i.Symbol] = q
+			out = append(out, q)
 		}
 	}
 	return out, err
