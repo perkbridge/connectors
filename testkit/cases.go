@@ -1497,7 +1497,7 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 	// The id may be the connector's own, for a broker whose ids are not unique.
 	// The platform needs one for each operation, the same in every read: it
 	// counts an operation with another id again.
-	ids := map[string]string{} // by amount
+	ids := map[string]string{} // by amount, as the connector writes it
 	seen := map[string]bool{}
 	for _, w := range want {
 		i := slices.IndexFunc(got.Ops, func(o connector.BalanceOp) bool { return o.Amount.Equal(w.Amount) })
@@ -1511,17 +1511,26 @@ func caseBalanceOps(ctx context.Context, r *Rig) error {
 		if o.Currency == "" || o.Time.Sub(w.Time).Abs() > time.Second || w.Symbol == "" && o.Kind != w.Kind {
 			return fmt.Errorf("BalanceOps: %+v, the broker has %+v", o, w)
 		}
-		seen[o.ID], ids[w.Amount.String()] = true, o.ID
+		seen[o.ID], ids[o.Amount.String()] = true, o.ID
 	}
 	r.Broker.Move(connector.Deposit, "", connector.MustDecimal("75"))
+	r.Broker.Move(connector.Interest, r.Symbol, connector.MustDecimal("-0.0161"))
 	again, err := read(ctx, time.Now().Add(-time.Hour)) // without the first operations
-	if r.heard(err) != nil || len(again.Ops) < 61 {
+	if r.heard(err) != nil || len(again.Ops) < 62 {
 		return fmt.Errorf("BalanceOps, again: %d operations, %v", len(again.Ops), err)
 	}
+	known := 0
 	for _, o := range again.Ops {
-		if id, ok := ids[o.Amount.String()]; ok && id != o.ID {
+		id, ok := ids[o.Amount.String()]
+		if ok && id != o.ID {
 			return fmt.Errorf("BalanceOps: the operation %s has the id %s in the next read", id, o.ID)
 		}
+		if ok {
+			known++
+		}
+	}
+	if known < 60 {
+		return fmt.Errorf("BalanceOps, again: %d of 60 operations came back as they were", known)
 	}
 	want = r.Broker.Movements()
 	ages := time.Now().Add(-10 * 365 * 24 * time.Hour)
