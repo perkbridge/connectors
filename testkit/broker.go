@@ -45,7 +45,9 @@ const (
 	ReadOnlyKey   Refusal = "the key may only read"
 )
 
-// Order is an order as the broker keeps it.
+// Order is an order as the broker keeps it. IOC and FOK are about the order
+// itself: a stop that the broker calls IOC, for the market order it becomes, is
+// GTC here.
 type Order struct {
 	ID, Reference, Symbol string
 	Side                  connector.Side
@@ -186,7 +188,8 @@ func (b *Broker) Key() Key {
 	return b.key
 }
 
-// FillNext lets the next market order fill only volume; the rest is cancelled.
+// FillNext lets the next order that fills do so with this volume only. The rest
+// of a limit order goes on resting, that of any other order is cancelled.
 func (b *Broker) FillNext(volume connector.Decimal) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -235,6 +238,16 @@ func (b *Broker) HoldNext(reads int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.holdNext = reads
+}
+
+// Release looks at every held order now.
+func (b *Broker) Release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, h := range b.held {
+		h.reads = 0
+	}
+	b.look()
 }
 
 // Age makes everything that happened so far older.
@@ -402,7 +415,7 @@ func (b *Broker) match(o *Order, in *Instrument) {
 			volume = p.Volume
 		}
 	}
-	if b.fillNext != nil && o.Kind == connector.Market {
+	if b.fillNext != nil {
 		if b.fillNext.Cmp(volume) < 0 {
 			volume = *b.fillNext
 		}
@@ -432,7 +445,7 @@ func (b *Broker) match(o *Order, in *Instrument) {
 	b.splitNext = 0
 	if o.Open().IsZero() {
 		b.end(o, connector.StateFilled)
-	} else {
+	} else if o.Kind != connector.Limit || o.ReduceOnly {
 		b.end(o, connector.StateCancelled)
 	}
 }

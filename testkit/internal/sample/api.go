@@ -21,7 +21,9 @@ const (
 	Host   = "api.sample.example"
 	Secret = "sample-secret-value"
 	page   = 50
-	window = 5 * time.Second // how far a request's time may be off
+	// A request's time may be this much behind the broker's clock, and ahead.
+	window = 5 * time.Second
+	ahead  = time.Second
 )
 
 type envelope struct {
@@ -63,7 +65,7 @@ func API(b *testkit.Broker) http.Handler {
 				answer(w, nil, testkit.Refusal("login"))
 				return
 			}
-			if err != nil || sent.Sub(b.Now()).Abs() > window {
+			if err != nil || sent.Before(b.Now().Add(-window)) || sent.After(b.Now().Add(ahead)) {
 				answer(w, nil, testkit.Refusal("time"))
 				return
 			}

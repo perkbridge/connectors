@@ -20,8 +20,9 @@ type Endpoint struct{ Method, Path string }
 
 func (e Endpoint) String() string { return e.Method + " " + e.Path }
 
-// Rig is a connector over a fresh fake broker, not signed in yet. The broker
-// has at least 100 smallest volumes' worth of money.
+// Rig is a connector over a fresh fake broker, not signed in yet. The balance
+// pays for 120 volume steps (at 10:1) and not for the largest volume. Give Env a
+// high RateBudget: a case makes many requests in a short time.
 type Rig struct {
 	Connector connector.Connector
 	Env       connector.Env
@@ -231,7 +232,7 @@ func (r *Rig) eachFault(ctx context.Context, what string, read func(context.Cont
 		return fmt.Errorf("%s did not ask the broker", what)
 	}
 	for i := range calls {
-		for _, f := range []Fault{{Before: Status(http.StatusBadGateway)}, {Before: Status(http.StatusBadGateway), Times: -1}, {Before: r.Unclear, Times: -1}} {
+		for _, f := range []Fault{{Before: Status(http.StatusBadGateway)}, {Before: Status(http.StatusBadGateway), Times: -1}, {Before: r.Unclear, Times: -1}, {Before: r.TooMany, Times: -1}} {
 			f.Skip = i
 			r.Server.Inject(f)
 			failed, wrong := read(ctx)
@@ -273,8 +274,12 @@ func (r *Rig) closing(p connector.Position, volume connector.Decimal) connector.
 }
 
 func (r *Rig) close(ctx context.Context, q connector.CloseRequest) (connector.Outcome, error) {
+	return r.closeIn(ctx, writeDeadline, q)
+}
+
+func (r *Rig) closeIn(ctx context.Context, limit time.Duration, q connector.CloseRequest) (connector.Outcome, error) {
 	r.sends++
-	return r.call(ctx, writeDeadline, func(ctx context.Context) connector.Outcome { return r.Connector.Close(ctx, q) })
+	return r.call(ctx, limit, func(ctx context.Context) connector.Outcome { return r.Connector.Close(ctx, q) })
 }
 
 func (r *Rig) find(ctx context.Context, ref string, since time.Time) (connector.Found, error) {
@@ -452,7 +457,7 @@ func (r *Rig) pending(ctx context.Context, q connector.OrderRequest) (connector.
 		if o.Reference != q.Reference {
 			continue
 		}
-		if o.ID == "" || o.Symbol != q.Symbol || o.Side != q.Side || o.Kind != q.Kind || !o.Volume.Equal(q.Volume) || !o.Price.Equal(*q.Price) || !same(o.SL, q.SL) || !same(o.TP, q.TP) || o.CreatedAt.IsZero() {
+		if o.ID == "" || o.Symbol != q.Symbol || o.Side != q.Side || o.Kind != q.Kind || !o.Volume.Equal(q.Volume) || !o.Price.Equal(*q.Price) || !same(o.SL, q.SL) || !same(o.TP, q.TP) || o.StopPrice != nil || o.TIF != "" && o.TIF != q.TIF || o.CreatedAt.IsZero() {
 			return o, fmt.Errorf("Orders: %+v, asked for %+v", o, q)
 		}
 		return o, nil

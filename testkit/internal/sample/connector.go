@@ -70,6 +70,17 @@ type Bugs struct {
 	OrdersIgnoreLimits   bool // the limit orders could not be read
 	OrdersTotalVolume    bool // the whole volume instead of what is open
 	OpsIgnoreError       bool
+	PollsThenSendsAgain  bool
+	PollsThenRejects     bool
+	FindIgnoresFills     bool // the fills could not be read and there is no order
+	CloseErrorIsRejected bool
+	CloseSendsAgain      bool
+	ClockIsNeverRead     bool // after Connect
+	StopsAreIOC          bool // in the book
+	StopLossAmended      bool // of a pending order
+	TooManyIsNothing     bool // a read that was refused for its rate is an empty answer
+	RestingIsPartial     bool // a part of an order that still works is final
+	FirstPageOfFills     bool
 	OpsCoverEverything   bool
 }
 
@@ -168,7 +179,10 @@ func (c *Connector) call(ctx context.Context, method, path string, q url.Values,
 // read asks once more after a clock that ran away.
 func (c *Connector) read(ctx context.Context, path string, q url.Values, out any) (string, error) {
 	next, err := c.call(ctx, http.MethodGet, path, q, nil, out)
-	if errors.Is(err, refused("time")) {
+	if limited := (*connector.RateLimitedError)(nil); c.bugs.TooManyIsNothing && errors.As(err, &limited) {
+		return "", nil
+	}
+	if errors.Is(err, refused("time")) && !c.bugs.ClockIsNeverRead {
 		if err = c.syncClock(ctx); err == nil {
 			next, err = c.call(ctx, http.MethodGet, path, q, nil, out)
 		}
@@ -328,7 +342,10 @@ func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
 		if c.bugs.OrdersTotalVolume {
 			o.Volume = o.Total
 		}
-		b.Orders = append(b.Orders, connector.PendingOrder{ID: o.ID, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, Volume: o.Volume, Price: *o.Price, SL: o.SL, TP: o.TP, CreatedAt: o.Created, Reference: o.Reference})
+		if c.bugs.StopsAreIOC && o.Kind == connector.Stop {
+			o.TIF = connector.IOC
+		}
+		b.Orders = append(b.Orders, connector.PendingOrder{ID: o.ID, Symbol: o.Symbol, Side: o.Side, Kind: o.Kind, Volume: o.Volume, Price: *o.Price, SL: o.SL, TP: o.TP, TIF: o.TIF, CreatedAt: o.Created, Reference: o.Reference})
 	}
 	return b, nil
 }
@@ -399,6 +416,12 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		if c.bugs.FindFirstFill && len(fills) > 1 {
 			fills = fills[:1]
 		}
+		if c.bugs.FirstPageOfFills && len(fills) > page {
+			fills = fills[:page]
+		}
+		if c.bugs.FindIgnoresFills && len(list) == 0 {
+			err = nil
+		}
 	}
 	if err != nil {
 		if c.bugs.FindSwallowsErrors {
@@ -444,6 +467,9 @@ func (c *Connector) send(ctx context.Context, o orderBody) connector.Outcome {
 			_, _ = c.call(context.WithoutCancel(ctx), http.MethodPost, "/order", nil, o, nil)
 		}()
 	}
+	if errors.Is(err, refused("time")) && !c.bugs.ClockIsNeverRead {
+		_ = c.syncClock(ctx) // for the next order; this one is refused
+	}
 	var no refused
 	switch {
 	case errors.As(err, &no) && (no != refused(testkit.Duplicate) || c.bugs.DuplicateIsRejected):
@@ -459,13 +485,25 @@ func (c *Connector) send(ctx context.Context, o orderBody) connector.Outcome {
 	if err == nil && len(f.Orders) == 0 && c.bugs.SendsAgainUnseen {
 		_, _ = c.call(ctx, http.MethodPost, "/order", nil, o, nil)
 	}
+	if c.bugs.PollsThenSendsAgain || c.bugs.PollsThenRejects {
+		for i := 0; i < 5 && err == nil && len(f.Orders) == 0; i++ {
+			time.Sleep(20 * time.Millisecond)
+			f, err = c.Find(ctx, o.Reference, time.Now().Add(-time.Hour))
+		}
+		if err == nil && len(f.Orders) == 0 && c.bugs.PollsThenRejects {
+			return connector.Rejected(connector.RejectOther, "never arrived")
+		}
+		if err == nil && len(f.Orders) == 0 {
+			_, _ = c.call(ctx, http.MethodPost, "/order", nil, o, nil)
+		}
+	}
 	if err != nil || len(f.Orders) != 1 {
 		return connector.Uncertain("received; it could not be read back")
 	}
 	switch x := f.Orders[0]; {
 	case x.State == connector.StateFilled, len(x.Executions) > 0 && c.bugs.PartialIsFilled:
 		return connector.Filled(x.ID, x.Executions, o.Symbol)
-	case x.State == connector.StateCancelled && len(x.Executions) > 0:
+	case (x.State == connector.StateCancelled || c.bugs.RestingIsPartial) && len(x.Executions) > 0:
 		return connector.PartiallyFilled(x.ID, x.Executions, o.Symbol)
 	case x.State == connector.StateRejected:
 		return connector.Rejected(connector.RejectOther, x.Message)
@@ -485,10 +523,16 @@ func (c *Connector) Place(ctx context.Context, r connector.OrderRequest) connect
 	if c.bugs.DropsTIF {
 		o.TIF = ""
 	}
-	if c.bugs.DropsStopLoss || c.bugs.StopLossSecond {
+	pending := r.Kind != connector.Market
+	if c.bugs.DropsStopLoss || c.bugs.StopLossSecond && !pending || c.bugs.StopLossAmended && pending {
 		o.SL = nil
 	}
 	out := c.send(ctx, o)
+	if c.bugs.StopLossAmended && r.SL != nil && pending {
+		if f, err := c.Find(ctx, r.Reference, time.Now().Add(-time.Hour)); err == nil && len(f.Orders) == 1 {
+			_, _ = c.call(ctx, http.MethodPost, "/amend", nil, orderBody{ID: f.Orders[0].ID, SL: r.SL}, nil)
+		}
+	}
 	if c.bugs.StopLossSecond && r.SL != nil && r.Kind == connector.Market {
 		_, _ = c.call(ctx, http.MethodPost, "/stops", nil, orderBody{Symbol: r.Symbol, SL: r.SL}, nil)
 	}
@@ -504,6 +548,13 @@ func (c *Connector) Close(ctx context.Context, r connector.CloseRequest) connect
 	if c.bugs.CloseWithoutLook { // takes the side from the account instead of the request
 		if ps, err := c.Positions(ctx); err == nil && len(ps) == 1 && ps[0].Side == connector.Sell {
 			o.Side = connector.Buy
+		}
+	}
+	if c.bugs.CloseErrorIsRejected || c.bugs.CloseSendsAgain {
+		if _, err := c.call(ctx, http.MethodPost, "/order", nil, o, nil); err == nil {
+			return connector.Uncertain("received")
+		} else if c.bugs.CloseErrorIsRejected {
+			return connector.Rejected(connector.RejectOther, err.Error())
 		}
 	}
 	return c.send(ctx, o)

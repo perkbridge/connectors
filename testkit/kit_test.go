@@ -101,6 +101,17 @@ func TestMistakes(t *testing.T) {
 		"whole volume in the book":   {sample.Bugs{OrdersTotalVolume: true}, []string{"fills-while-resting"}},
 		"balance ops not read":       {sample.Bugs{OpsIgnoreError: true}, []string{"balance-ops"}},
 		"balance ops of ten years":   {sample.Bugs{OpsCoverEverything: true}, []string{"balance-ops"}},
+		"polls, then sends again":    {sample.Bugs{PollsThenSendsAgain: true}, []string{"received-not-placed"}},
+		"polls, then rejects":        {sample.Bugs{PollsThenRejects: true}, []string{"received-not-placed"}},
+		"find ignores fills":         {sample.Bugs{FindIgnoresFills: true}, []string{"forgotten-order"}},
+		"close error is rejected":    {sample.Bugs{CloseErrorIsRejected: true}, []string{"close-answer-lost"}},
+		"close is sent again":        {sample.Bugs{CloseSendsAgain: true}, []string{"close-answer-lost"}},
+		"clock is never read again":  {sample.Bugs{ClockIsNeverRead: true}, []string{"clock"}},
+		"stops are ioc":              {sample.Bugs{StopsAreIOC: true}, []string{"pending-orders"}},
+		"stop loss by an amend":      {sample.Bugs{StopLossAmended: true}, []string{"stop-loss-with-order"}},
+		"429 is an empty answer":     {sample.Bugs{TooManyIsNothing: true}, []string{"too-many-requests", "find-incomplete", "orders-incomplete"}},
+		"a working part is final":    {sample.Bugs{RestingIsPartial: true}, []string{"fills-while-resting"}},
+		"first page of fills":        {sample.Bugs{FirstPageOfFills: true}, []string{"many-fills"}},
 		"cancel is always success":   {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
 	} {
 		t.Run(name, func(t *testing.T) {

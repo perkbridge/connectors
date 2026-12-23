@@ -50,7 +50,7 @@ var (
 	reName    = regexp.MustCompile(`^[a-z][a-z0-9]*(-[a-z0-9]+)*$`)
 	reVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 	// A release holds source only, and nothing that changes where it is built from.
-	refused = []string{".a", ".o", ".so", ".syso", ".exe", ".zip", ".pem", ".key"}
+	refused = []string{".a", ".o", ".so", ".syso", ".exe", ".zip", ".pem", ".key", ".env"}
 )
 
 func run(repo, name, version, ref, out string) (result, error) {

@@ -29,7 +29,8 @@ Each reviewer answers every point with the file and line.
 3. **Hosts.** Only the login's own broker is contacted, and every host is in
    `connector.yaml`. The user picks an address from a list and types none.
 4. **Nothing unasked.** No order, transfer, withdrawal, leverage or setting that
-   the platform did not ask for, and no second try of an order.
+   the platform did not ask for, and no second try of an order. The test kit
+   sees a second try only within 0.4 s after the call.
 5. **Closing.** Every close can only reduce. It works while the session may only
    close. Where the broker takes a deadline with an order, an opening order
    carries one that ends before the platform's own, taken from the broker's

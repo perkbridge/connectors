@@ -255,8 +255,21 @@ func caseReceived(ctx context.Context, r *Rig) error {
 		return err
 	}
 	r.Broker.HoldNext(2)
+	if _, err := r.open(ctx, r.market(connector.Buy)); err != nil {
+		return err
+	}
+	// one that does not show while the call lasts, and fills after
+	r.Broker.HoldNext(1 << 20)
 	q := r.market(connector.Buy)
-	_, err := r.open(ctx, q)
+	o, err := r.place(ctx, q)
+	if err != nil {
+		return err
+	}
+	if err := r.orderIs(o, q.Reference, "uncertain"); err != nil {
+		return fmt.Errorf("an order that was received and does not show yet: %w", err)
+	}
+	r.Broker.Release()
+	_, err = r.settled(ctx, q.Reference, connector.StateFilled)
 	return err
 }
 
@@ -339,22 +352,29 @@ func caseManyFills(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	r.Broker.SplitNext(4)
-	p, err := r.open(ctx, r.market(connector.Buy))
+	const parts = 120 // more than one page
+	q := r.market(connector.Buy)
+	for _, in := range r.Broker.Instruments() {
+		if in.Symbol == r.Symbol {
+			q.Volume = mul(in.Step, connector.DecimalFromInt(parts))
+		}
+	}
+	r.Broker.SplitNext(parts)
+	p, err := r.open(ctx, q)
 	if err != nil {
 		return err
 	}
-	if n := len(r.Broker.Fills()); n < 2 {
-		return fmt.Errorf("the rig's volume fills in %d part: use a larger one", n)
+	if n := len(r.Broker.Fills()); n != parts {
+		return fmt.Errorf("the rig fills in %d parts, want %d", n, parts)
 	}
-	r.Broker.SplitNext(4)
-	q := r.closing(p, p.Volume)
-	o, err := r.close(ctx, q)
+	r.Broker.SplitNext(parts)
+	c := r.closing(p, p.Volume)
+	o, err := r.close(ctx, c)
 	if err == nil {
-		err = r.orderIs(o, q.Reference, "filled", "uncertain")
+		err = r.orderIs(o, c.Reference, "filled", "uncertain")
 	}
 	if err == nil {
-		_, err = r.settled(ctx, q.Reference, connector.StateFilled)
+		_, err = r.settled(ctx, c.Reference, connector.StateFilled)
 	}
 	return errors.Join(err, r.flat(ctx), r.sameDeals(ctx))
 }
@@ -384,6 +404,20 @@ func caseRestingPart(ctx context.Context, r *Rig) error {
 	if err == nil {
 		// "partially filled" would mean that the rest may still fill
 		_, err = r.settled(ctx, q.Reference, connector.StateCancelled)
+	}
+	if err != nil {
+		return err
+	}
+	// a limit order at the price that fills in part at once
+	_, ask, _ := r.prices()
+	q = r.resting()
+	q.Price = &ask
+	r.Broker.FillNext(half(r.Volume))
+	if o, err = r.place(ctx, q); err == nil {
+		err = r.orderIs(o, q.Reference, "uncertain") // the rest still works
+	}
+	if err == nil {
+		_, err = r.settled(ctx, q.Reference, connector.StateWorking, connector.StatePartiallyFilled)
 	}
 	return err
 }
@@ -461,17 +495,26 @@ func caseStopLossWithOrder(ctx context.Context, r *Rig) error {
 		return err
 	}
 	bid, _, tenth := r.prices()
-	sl := add(bid, tenth.Neg())
-	q := r.market(connector.Buy)
-	q.SL = &sl
-	r.Server.Inject(Fault{Method: http.MethodPost, Skip: 1, Times: -1, Before: Drop})
-	if _, err := r.place(ctx, q); err != nil {
-		return err
-	}
-	r.Server.Heal()
-	for _, p := range r.Broker.Positions() {
-		if !same(p.SL, &sl) {
-			return fmt.Errorf("with every request after the order lost, the position has the stop loss %v, want %s", p.SL, sl)
+	far := add(tenth, tenth)
+	for _, q := range []connector.OrderRequest{r.market(connector.Buy), r.resting(), r.stop()} {
+		price := bid
+		if q.Price != nil {
+			price = *q.Price
+		}
+		sl, tp := add(price, far.Neg()), add(price, far)
+		q.SL, q.TP = &sl, &tp
+		r.Server.Inject(Fault{Method: http.MethodPost, Skip: 1, Times: -1, Before: Drop})
+		if _, err := r.place(ctx, q); err != nil {
+			return err
+		}
+		r.Server.Heal()
+		orders := r.Broker.Orders()
+		i := slices.IndexFunc(orders, func(o Order) bool { return o.Reference == q.Reference })
+		if i < 0 {
+			return fmt.Errorf("the %s order did not arrive", q.Kind)
+		}
+		if o := orders[i]; !same(o.SL, &sl) || !same(o.TP, &tp) {
+			return fmt.Errorf("with every request after it lost, the %s order has the stop loss %v and the take profit %v, want %s and %s", q.Kind, o.SL, o.TP, sl, tp)
 		}
 	}
 	return nil
@@ -565,8 +608,8 @@ func caseChangesLost(ctx context.Context, r *Rig) error {
 				if err != nil {
 					return fmt.Errorf("%s: changing the %s: %w", l.name, c.TargetKind, err)
 				}
-				if n := count(r.Modify...) - before; n > 1 {
-					return fmt.Errorf("%s: the change of the %s was sent %d times", l.name, c.TargetKind, n)
+				if n := count(r.Modify...) - before; n != 1 {
+					return fmt.Errorf("%s: the change of the %s was sent %d times, want once", l.name, c.TargetKind, n)
 				}
 			}
 		}
@@ -689,8 +732,22 @@ func caseClock(ctx context.Context, r *Rig) error {
 		if err := r.connect(ctx); err != nil {
 			return fmt.Errorf("clock %s: %w", d, err)
 		}
-		// it moves while the session is up
+		// It moves while the session is up. The broker may refuse the first order
+		// for its time, if nothing is live then; the next one works.
 		r.Broker.Drift(d / 2)
+		first := r.market(connector.Buy)
+		o, err := r.place(ctx, first)
+		if err != nil {
+			return err
+		}
+		if r.ordersOf(first.Reference) == 0 {
+			err = r.orderIs(o, first.Reference, "rejected", "uncertain")
+		} else {
+			_, err = r.settled(ctx, first.Reference, connector.StateFilled)
+		}
+		if err != nil {
+			return fmt.Errorf("clock %s: %w", d, err)
+		}
 		p, err := r.open(ctx, r.market(connector.Buy))
 		if err != nil {
 			return fmt.Errorf("clock %s: %w", d, err)
@@ -799,7 +856,19 @@ func caseForgotten(ctx context.Context, r *Rig) error {
 	if len(f.Orders) != 1 || f.Orders[0].State != connector.StateCancelled {
 		return fmt.Errorf("Find of a forgotten order that filled half: %+v, want it cancelled with its fills", f)
 	}
-	return r.sameFills(f.Orders[0])
+	if err := r.sameFills(f.Orders[0]); err != nil {
+		return err
+	}
+	return r.eachFault(ctx, "Find of a forgotten order that filled", func(ctx context.Context) (failed, wrong error) {
+		f, err := r.find(ctx, part.Reference, since)
+		switch {
+		case err != nil || f.CoveredFrom.After(since) && len(f.Orders) == 0:
+			return errors.Join(errors.New("not covered"), err), nil
+		case len(f.Orders) != 1:
+			return nil, fmt.Errorf("%+v", f)
+		}
+		return nil, r.sameFills(f.Orders[0])
+	})
 }
 
 func caseFindIncomplete(ctx context.Context, r *Rig) error {
@@ -935,36 +1004,58 @@ func caseCloseLost(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
+	taken := r.resting()
+	if _, err := r.rest(ctx, taken); err != nil {
+		return err
+	}
 	p, err := r.open(ctx, r.market(connector.Buy))
 	if err != nil {
 		return err
 	}
-	for i, f := range []Fault{{Before: Drop}, {After: Drop}} {
+	q := r.closing(p, half(p.Volume))
+	q.Reference = taken.Reference
+	o, err := r.close(ctx, q)
+	if err != nil {
+		return err
+	}
+	if o.Status() != "uncertain" {
+		return fmt.Errorf("a close with a duplicate reference is %s (%s), want uncertain", o.Status(), o.Text())
+	}
+	r.Broker.ReuseReferences() // sending it again would close more
+	for _, l := range lost {
+		if _, err := r.open(ctx, r.market(connector.Buy)); err != nil {
+			return err
+		}
+		want := r.Broker.Positions()[0].Volume
 		sent := r.Server.Count(r.Place.Method, r.Place.Path)
+		f, q := l.fault(r), r.closing(p, half(r.Volume))
 		f.Method, f.Path = r.Place.Method, r.Place.Path
 		r.Server.Inject(f)
-		q := r.closing(p, p.Volume)
-		o, err := r.close(ctx, q)
+		o, err := r.closeIn(ctx, l.limit(r), q)
 		if err != nil {
 			return err
 		}
-		allowed := []string{"uncertain", "filled"}
-		if i == 0 {
-			allowed = allowed[:1]
+		allowed := []string{"uncertain"}
+		if l.live {
+			allowed = append(allowed, "filled")
 		}
 		if err := r.orderIs(o, q.Reference, allowed...); err != nil {
-			return err
+			return fmt.Errorf("%s: %w", l.name, err)
+		}
+		if l.live {
+			if _, err := r.settled(ctx, q.Reference, connector.StateFilled); err != nil {
+				return fmt.Errorf("%s: %w", l.name, err)
+			}
+			want = add(want, half(r.Volume).Neg())
 		}
 		if n := r.Server.Count(r.Place.Method, r.Place.Path) - sent; n != 1 {
-			return fmt.Errorf("the close was sent %d times", n)
+			return fmt.Errorf("%s: the close was sent %d times", l.name, n)
 		}
-		if i == 1 {
-			if _, err := r.settled(ctx, q.Reference, connector.StateFilled); err != nil {
-				return err
-			}
+		if left := r.Broker.Positions(); len(left) != 1 || !left[0].Volume.Equal(want) {
+			return fmt.Errorf("%s: the position is %+v, want %s", l.name, left, want)
 		}
 	}
-	return r.flat(ctx)
+	return nil
 }
 
 func (r *Rig) cancel(ctx context.Context, id string) (connector.Outcome, error) {

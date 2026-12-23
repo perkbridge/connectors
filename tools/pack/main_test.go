@@ -106,6 +106,7 @@ func TestPackRefuses(t *testing.T) {
 		"replace":           {map[string]string{"acme/go.mod": "module github.com/perkbridge/connectors/acme\nreplace a => ../b\n"}, "refuses replace"},
 		"workspace":         {map[string]string{"acme/go.work": "go 1.27\n"}, "does not belong"},
 		"login file":        {map[string]string{"acme/.env.local": "x"}, "does not belong"},
+		"login file 2":      {map[string]string{"acme/prod.env": "x"}, "does not belong"},
 		"compiled":          {map[string]string{"acme/x.syso": "x"}, "does not belong"},
 		"no change listed":  {map[string]string{"acme/CHANGELOG.md": "## 0.9.0\n"}, "no heading"},
 		"different license": {map[string]string{"acme/LICENSE": "other\n"}, "LICENSE differs"},
