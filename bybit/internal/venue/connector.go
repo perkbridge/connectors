@@ -41,6 +41,8 @@ type Connector struct {
 	// pending are the orders of the last book: a change needs the symbol, which
 	// never changes, and the platform sends the id only.
 	pending map[string]target
+	// quotes are the last ones: Bybit does not tell when a price changed.
+	quotes map[string]connector.Quote
 }
 
 type target struct {
@@ -65,6 +67,7 @@ func New(t http.RoundTripper) *Connector {
 			return http.ErrUseLastResponse // a signed request goes to Bybit only
 		}},
 		session: connector.Session{State: connector.Restarting},
+		quotes:  map[string]connector.Quote{},
 	}
 }
 
@@ -380,10 +383,22 @@ func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Q
 			if x.Bid1Price.price() == nil || x.Ask1Price.price() == nil {
 				quality = connector.NoData
 			}
-			out = append(out, connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality})
+			out = append(out, c.changed(connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality}))
 		}
 	}
 	return out, nil
+}
+
+// changed gives a quote the time of its last change: the platform finds a price
+// feed that stands still by it.
+func (c *Connector) changed(q connector.Quote) connector.Quote {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old, ok := c.quotes[q.Symbol]; ok && old.Bid.Equal(q.Bid) && old.Ask.Equal(q.Ask) {
+		q.Time = old.Time
+	}
+	c.quotes[q.Symbol] = q
+	return q
 }
 
 type position struct {

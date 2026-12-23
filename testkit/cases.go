@@ -170,7 +170,44 @@ func caseAccount(ctx context.Context, r *Rig) error {
 	if q[0].Symbol != r.Symbol || !q[0].Bid.Equal(bid) || !q[0].Ask.Equal(ask) || q[0].DataQuality != connector.Fresh {
 		return fmt.Errorf("Quotes: %+v, the broker has %s and %s", q[0], bid, ask)
 	}
+	if err := r.quoteTime(ctx, q[0]); err != nil {
+		return err
+	}
 	return r.flat(ctx)
+}
+
+// quoteTime: the time of a quote is that of the last price change, never of the
+// call. The platform finds a price feed that stands still by it.
+func (r *Rig) quoteTime(ctx context.Context, first connector.Quote) error {
+	select { // some brokers have whole seconds
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(1100 * time.Millisecond):
+	}
+	read := func() (connector.Quote, error) {
+		q, err := r.reads().Quotes(ctx, []string{r.Symbol})
+		if r.heard(err) != nil || len(q) != 1 {
+			return connector.Quote{}, fmt.Errorf("Quotes: %d quotes, %w", len(q), err)
+		}
+		return q[0], nil
+	}
+	same, err := read()
+	if err != nil {
+		return err
+	}
+	if first.Time.IsZero() || !same.Time.Equal(first.Time) {
+		return fmt.Errorf("Quotes: the time went from %s to %s though the price did not change", first.Time, same.Time)
+	}
+	bid, ask, tick := r.prices()
+	r.Broker.SetPrice(r.Symbol, add(bid, tick), add(ask, tick))
+	moved, err := read()
+	if err != nil {
+		return err
+	}
+	if !moved.Time.After(first.Time) || !moved.Bid.Equal(add(bid, tick)) {
+		return fmt.Errorf("Quotes: %+v after the price changed, it was %+v", moved, first)
+	}
+	return nil
 }
 
 func caseLoginRefused(ctx context.Context, r *Rig) error {

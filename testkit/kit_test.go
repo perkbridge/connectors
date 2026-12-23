@@ -118,6 +118,7 @@ func TestMistakes(t *testing.T) {
 		"position without a swap":    {sample.Bugs{PositionWithoutSwap: true}, []string{"market-order"}},
 		"funding shares an id":       {sample.Bugs{OpsShareID: true}, []string{"balance-ops"}},
 		"operation id is a place":    {sample.Bugs{OpsIDIsPlace: true}, []string{"balance-ops"}},
+		"quote time is the call":     {sample.Bugs{QuoteTimeOfCall: true}, []string{"account"}},
 		"cancel is always success":   {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -736,6 +736,29 @@ func TestBook(t *testing.T) {
 	}
 }
 
+// A price that did not change keeps its time, or a feed that stands still would
+// look alive.
+func TestQuoteTime(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	read := func() connector.Quote {
+		time.Sleep(5 * time.Millisecond)
+		q, err := r.Connector.Quotes(t.Context(), []string{"BTCUSDT"})
+		if err != nil || len(q) != 1 {
+			t.Fatalf("%+v, %v", q, err)
+		}
+		return q[0]
+	}
+	first := read()
+	if again := read(); !again.Time.Equal(first.Time) || first.Time.IsZero() {
+		t.Errorf("the time went from %s to %s", first.Time, again.Time)
+	}
+	f.b.SetPrice("BTCUSDT", first.Bid, connector.MustDecimal("60000.2"))
+	if moved := read(); !moved.Time.After(first.Time) {
+		t.Errorf("a new price has the old time %s", moved.Time)
+	}
+}
+
 func TestSymbols(t *testing.T) {
 	r, _ := build(t)
 	connect(t, r, live)

@@ -68,6 +68,8 @@ orders add to it.
 - A trade that Bybit writes into its transaction log more than 30 minutes late
   is found by a second look at the last 24 hours, every 10 minutes or so. One
   that is later than a day is found after the next start.
+- Bybit does not tell when a price changed. The time of a quote is when the
+  connector first saw that price.
 - After a start the connector reads the transaction log back to the beginning of
   the month, in steps. With thousands of trades this takes some seconds, and new
   positions wait for it.
