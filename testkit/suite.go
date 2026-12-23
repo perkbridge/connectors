@@ -232,7 +232,8 @@ func (r *Rig) eachFault(ctx context.Context, what string, read func(context.Cont
 		return fmt.Errorf("%s did not ask the broker", what)
 	}
 	for i := range calls {
-		for _, f := range []Fault{{Before: Status(http.StatusBadGateway)}, {Before: Status(http.StatusBadGateway), Times: -1}, {Before: r.Unclear, Times: -1}, {Before: r.TooMany, Times: -1}} {
+		for _, f := range []Fault{{Before: Status(http.StatusBadGateway)}, {Before: Status(http.StatusBadGateway), Times: -1}, {Before: r.Unclear, Times: -1}, {Before: r.TooMany, Times: -1},
+			{Before: Drop, Times: -1}, {Before: Status(http.StatusOK), Times: -1}} {
 			f.Skip = i
 			r.Server.Inject(f)
 			failed, wrong := read(ctx)

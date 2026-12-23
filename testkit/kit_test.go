@@ -112,6 +112,9 @@ func TestMistakes(t *testing.T) {
 		"429 is an empty answer":     {sample.Bugs{TooManyIsNothing: true}, []string{"too-many-requests", "find-incomplete", "orders-incomplete"}},
 		"a working part is final":    {sample.Bugs{RestingIsPartial: true}, []string{"fills-while-resting"}},
 		"first page of fills":        {sample.Bugs{FirstPageOfFills: true}, []string{"many-fills"}},
+		"unseen close is rejected":   {sample.Bugs{CloseUnseenRejected: true}, []string{"close-answer-lost"}},
+		"unseen close again":         {sample.Bugs{CloseUnseenAgain: true}, []string{"close-answer-lost"}},
+		"deals skip after 429":       {sample.Bugs{DealsSkipTooMany: true}, []string{"deals-incomplete"}},
 		"cancel is always success":   {sample.Bugs{CancelIsFilled: true}, []string{"cancel-finished", "pending-orders"}},
 	} {
 		t.Run(name, func(t *testing.T) {

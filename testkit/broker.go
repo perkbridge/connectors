@@ -189,7 +189,8 @@ func (b *Broker) Key() Key {
 }
 
 // FillNext lets the next order that fills do so with this volume only. The rest
-// of a limit order goes on resting, that of any other order is cancelled.
+// of a limit order goes on resting; that of any other order, and of one that only
+// reduces, is cancelled.
 func (b *Broker) FillNext(volume connector.Decimal) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

@@ -81,6 +81,9 @@ type Bugs struct {
 	TooManyIsNothing     bool // a read that was refused for its rate is an empty answer
 	RestingIsPartial     bool // a part of an order that still works is final
 	FirstPageOfFills     bool
+	CloseUnseenRejected  bool
+	CloseUnseenAgain     bool
+	DealsSkipTooMany     bool
 	OpsCoverEverything   bool
 }
 
@@ -356,7 +359,8 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 	var fills []testkit.Fill
 	next, err := c.read(ctx, "/fills", q, &fills)
 	if err != nil {
-		if c.bugs.ForgetsCursor {
+		limited := (*connector.RateLimitedError)(nil)
+		if c.bugs.ForgetsCursor || c.bugs.DealsSkipTooMany && errors.As(err, &limited) {
 			return connector.DealPage{NextCursor: strconv.Itoa(1 << 20)}, nil
 		}
 		return connector.DealPage{}, err
@@ -557,7 +561,16 @@ func (c *Connector) Close(ctx context.Context, r connector.CloseRequest) connect
 			return connector.Rejected(connector.RejectOther, err.Error())
 		}
 	}
-	return c.send(ctx, o)
+	out := c.send(ctx, o)
+	if c.bugs.CloseUnseenRejected || c.bugs.CloseUnseenAgain {
+		if f, err := c.Find(ctx, r.Reference, time.Now().Add(-time.Hour)); err == nil && len(f.Orders) == 0 {
+			if c.bugs.CloseUnseenRejected {
+				return connector.Rejected(connector.RejectOther, "never arrived")
+			}
+			return c.send(ctx, o)
+		}
+	}
+	return out
 }
 
 // Cancel implements connector.Connector.

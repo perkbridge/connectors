@@ -1022,6 +1022,19 @@ func caseCloseLost(ctx context.Context, r *Rig) error {
 		return fmt.Errorf("a close with a duplicate reference is %s (%s), want uncertain", o.Status(), o.Text())
 	}
 	r.Broker.ReuseReferences() // sending it again would close more
+	// one that does not show while the call lasts, and fills after
+	r.Broker.HoldNext(1 << 20)
+	q = r.closing(p, half(p.Volume))
+	if o, err = r.close(ctx, q); err == nil {
+		err = r.orderIs(o, q.Reference, "uncertain")
+	}
+	if err != nil {
+		return fmt.Errorf("a close that was received and does not show yet: %w", err)
+	}
+	r.Broker.Release()
+	if _, err := r.settled(ctx, q.Reference, connector.StateFilled); err != nil {
+		return err
+	}
 	for _, l := range lost {
 		if _, err := r.open(ctx, r.market(connector.Buy)); err != nil {
 			return err
@@ -1424,31 +1437,29 @@ func caseDealsIncomplete(ctx context.Context, r *Rig) error {
 		return err
 	}
 	since := time.Now().Add(-time.Hour)
-	for skip := range 6 {
-		var all []connector.Deal
-		cursor, failed := "", false
-		away := Status(http.StatusBadGateway)
-		if skip >= 3 {
-			away = r.Unclear
-		}
-		r.Server.Inject(Fault{Skip: skip % 3, Before: away})
-		for {
-			p, err := r.reads().Deals(ctx, since, cursor)
-			if r.heard(err) != nil {
-				if failed {
-					return fmt.Errorf("Deals failed twice: %w", err)
+	for n, away := range []http.HandlerFunc{Status(http.StatusBadGateway), r.Unclear, r.TooMany, Drop, Status(http.StatusOK)} {
+		for skip := range 3 {
+			var all []connector.Deal
+			cursor, failed := "", false
+			r.Server.Inject(Fault{Skip: skip, Before: away})
+			for {
+				p, err := r.reads().Deals(ctx, since, cursor)
+				if r.heard(err) != nil {
+					if failed {
+						return fmt.Errorf("Deals failed twice: %w", err)
+					}
+					failed = true
+					continue // the platform asks again with the same cursor
 				}
-				failed = true
-				continue // the platform asks again with the same cursor
+				all, cursor = append(all, p.Deals...), p.NextCursor
+				if !p.HasMore {
+					break
+				}
 			}
-			all, cursor = append(all, p.Deals...), p.NextCursor
-			if !p.HasMore {
-				break
+			r.Server.Heal()
+			if err := compareDeals(all, r.Broker.Fills()); err != nil {
+				return fmt.Errorf("with request %d failing (%d): %w", skip+1, n, err)
 			}
-		}
-		r.Server.Heal()
-		if err := compareDeals(all, r.Broker.Fills()); err != nil {
-			return fmt.Errorf("with request %d failing: %w", skip+1, err)
 		}
 	}
 	return nil
@@ -1545,7 +1556,7 @@ func caseOutage(ctx context.Context, r *Rig) error {
 	if err := r.connect(ctx); err != nil {
 		return err
 	}
-	for _, away := range []http.HandlerFunc{Drop, Status(http.StatusServiceUnavailable), Status(http.StatusOK), r.Unclear} {
+	for _, away := range []http.HandlerFunc{Drop, Status(http.StatusServiceUnavailable), Status(http.StatusOK), r.Unclear, r.TooMany} {
 		r.Server.Inject(Fault{Before: away, Times: -1})
 		if ps, err := r.reads().Positions(ctx); r.heard(err) == nil {
 			return fmt.Errorf("Positions while the broker is away: %v, want an error", ps)
