@@ -333,30 +333,26 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 	if oldest := now.Add(-reach); since.Before(oldest.Add(-time.Second)) {
 		since = oldest
 	}
-	until := time.Now().Add(patience)
-	if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
-		until = d.Add(-500 * time.Millisecond)
-	}
-	for pause := 150 * time.Millisecond; ; pause = min(2*pause, time.Second) {
+	began := time.Now()
+	for look := 1; ; look++ {
 		// The executions come first: an order that filled was there before, so
 		// the orders, which are read after, must show it.
-		began := time.Now()
 		f, err := find(ctx, api, ref, since)
-		// Another look must end in time, also when it takes twice as long.
-		if !errors.Is(err, errMoving) || time.Until(until) < pause+2*time.Since(began) {
+		if !errors.Is(err, errMoving) || look >= 3 && time.Since(began) > patience {
 			return f, err
 		}
 		select {
 		case <-ctx.Done():
 			return connector.Found{}, ctx.Err()
-		case <-time.After(pause):
+		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
 
-// patience is how long Find waits for Bybit's lists to agree. On a demo account
-// the executions of an order came seconds after the order.
-const patience = 8 * time.Second
+// patience is how long Find looks again while Bybit's lists do not agree. It is
+// short on purpose: the platform holds back other orders of the account, also a
+// close, while it waits for Find, and asks again by itself.
+const patience = 1500 * time.Millisecond
 
 var errMoving = errors.New("Bybit's orders and executions do not agree yet")
 

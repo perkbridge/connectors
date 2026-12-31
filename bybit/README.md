@@ -60,9 +60,9 @@ orders add to it.
   as they are, and the platform does not show them.
 - Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
-- Bybit can show an order as filled seconds before it shows the executions. A
-  search waits up to 8 seconds for them, or until shortly before the platform's
-  deadline. It says "do not agree yet" when they still do not come.
+- Bybit can show an order as filled a moment before it shows the executions. A
+  search looks again for about 1.5 seconds. Then it says "do not agree yet", and
+  the platform asks again.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
   held up longer is refused instead of done late.
 - Changing one stop of a position sends the other one again with its old price.

@@ -310,30 +310,28 @@ func TestLateOrder(t *testing.T) {
 	}
 }
 
-// Bybit can show an order as filled some seconds before its executions. Find
-// waits for them, and says in time that it does not know when they do not come.
+// Bybit can show an order as filled a moment before its executions. Find looks
+// again for a short time only, because a close can be waiting for it.
 func TestFindWaitsForExecutions(t *testing.T) {
 	for _, c := range []struct {
-		name           string
-		late, deadline time.Duration
-		found          bool
+		name  string
+		late  time.Duration
+		found bool
 	}{
-		{"they come", 3 * time.Second, 10 * time.Second, true},
-		{"they do not come in time", time.Hour, 3 * time.Second, false},
+		{"they come", time.Second, true},
+		{"they do not come", time.Hour, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
 			r, f := build(t)
 			connect(t, r, demo)
 			f.late = c.late
 			if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: connector.MustDecimal("0.01")}); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), c.deadline)
-			defer cancel()
-			got, err := r.Connector.Find(ctx, ref(1), time.Now().Add(-time.Hour))
-			if ctx.Err() != nil {
-				t.Error("Find took all of its time")
+			began := time.Now()
+			got, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Hour))
+			if took := time.Since(began); took > 2500*time.Millisecond {
+				t.Errorf("it took %s", took)
 			}
 			if !c.found {
 				if !errors.Is(err, errMoving) {
