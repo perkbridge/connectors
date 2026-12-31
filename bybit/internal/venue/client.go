@@ -354,3 +354,16 @@ func minus(a, b connector.Decimal) (connector.Decimal, error) {
 	r := a.Rat()
 	return connector.DecimalFromRat(r.Sub(r, b.Rat()), 18)
 }
+
+// money is an amount for the platform, which reads at most 8 decimals; Bybit
+// gives more, for example in a fee or in the equity.
+func (n num) money() connector.Decimal {
+	if _, frac, _ := strings.Cut(n.String(), "."); len(frac) <= 8 {
+		return n.Decimal
+	}
+	d, err := connector.DecimalFromRat(n.Rat(), 8)
+	if err != nil { // more digits than a decimal can have
+		return n.Decimal
+	}
+	return d
+}

@@ -308,8 +308,9 @@ func deal(e entry) (connector.Deal, error) {
 	if id == "" {
 		id = e.key()
 	}
+	profit := e.CashFlow.money()
 	d := connector.Deal{ID: id, OrderID: e.OrderID, PositionID: e.Symbol, Symbol: e.Symbol, Side: side, Volume: e.Qty.Decimal, Price: e.TradePrice.Decimal,
-		Time: e.TransactionTime.Time, Fee: e.Fee.Neg(), Profit: &e.CashFlow.Decimal, Swap: &connector.Decimal{}, Reference: e.OrderLinkID, Entry: connector.EntryIn}
+		Time: e.TransactionTime.Time, Fee: e.Fee.money().Neg(), Profit: &profit, Swap: &connector.Decimal{}, Reference: e.OrderLinkID, Entry: connector.EntryIn}
 	// Size is what the position is after the trade, negative when short.
 	size, qty := e.Size.Rat(), e.Qty.Rat()
 	if side == connector.Sell {
@@ -372,7 +373,7 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 		if twice[id]++; twice[id] > 1 {
 			id += "/" + strconv.Itoa(twice[id])
 		}
-		out.Ops = append(out.Ops, connector.BalanceOp{ID: id, Time: e.TransactionTime.Time, Kind: kind, Amount: e.Change.Decimal, Currency: "USDT", Comment: strings.TrimSpace(e.Type + " " + e.Symbol)})
+		out.Ops = append(out.Ops, connector.BalanceOp{ID: id, Time: e.TransactionTime.Time, Kind: kind, Amount: e.Change.money(), Currency: "USDT", Comment: strings.TrimSpace(e.Type + " " + e.Symbol)})
 	}
 	return out, nil
 }

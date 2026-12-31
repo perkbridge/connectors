@@ -277,7 +277,7 @@ func (c *Connector) Account(ctx context.Context) (connector.Account, error) {
 		if err != nil {
 			return connector.Account{}, err
 		}
-		a.Balance, a.Equity, a.Margin = coin.WalletBalance.Decimal, coin.Equity.Decimal, margin
+		a.Balance, a.Equity, a.Margin = coin.WalletBalance.money(), coin.Equity.money(), num{margin, true}.money()
 		return a, nil
 	}
 	// Never zero: that would look like a lost account.
@@ -472,9 +472,10 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 		if opened.IsZero() {
 			opened = p.CreatedTime // the first position ever on this symbol
 		}
+		profit := p.UnrealisedPnl.money()
 		// Funding is paid from the balance at once, so no position carries any.
 		out = append(out, connector.Position{ID: p.id(), Symbol: p.Symbol, Side: side, Volume: p.Size.Decimal, Price: p.AvgPrice.Decimal,
-			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &p.UnrealisedPnl.Decimal, Swap: &connector.Decimal{}})
+			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &profit, Swap: &connector.Decimal{}})
 	}
 	return out, nil
 }

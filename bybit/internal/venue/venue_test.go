@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -839,5 +840,37 @@ func TestSymbols(t *testing.T) {
 	}
 	if q, err = r.Connector.Quotes(t.Context(), []string{"A", "B", "ETHUSDT", "BTCUSDT"}); err != nil || len(q) != 2 {
 		t.Errorf("%+v, %v", q, err)
+	}
+}
+
+// The platform reads money with at most 8 decimals and drops an answer with
+// more; Bybit gives more.
+func TestMoneyDecimals(t *testing.T) {
+	for in, want := range map[string]string{"-5": "-5", "0.10": "0.10", "1.12345678": "1.12345678", "10000.123456789": "10000.12345679", "-0.0512345678901": "-0.05123457", "-0.000000001": "0.00000000", "": "0"} {
+		var n num
+		if err := json.Unmarshal([]byte(strconv.Quote(in)), &n); err != nil {
+			t.Fatal(err)
+		}
+		if got := n.money().String(); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
+		}
+	}
+	r, _ := build(t)
+	connect(t, r, live)
+	r.Server.Inject(testkit.Fault{Path: "/v5/account/wallet-balance", Before: func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","coin":[{"coin":"USDT","walletBalance":"100.123456789","equity":"99.98765432109","totalOrderIM":"0.0000000011","totalPositionIM":"1.1"}]}]}}`)
+	}})
+	a, err := r.Connector.Account(t.Context())
+	if err != nil || a.Balance.String() != "100.12345679" || a.Equity.String() != "99.98765432" || a.Margin.String() != "1.10000000" {
+		t.Errorf("%+v, %v", a, err)
+	}
+	var e entry
+	line := `{"side":"Buy","qty":"1","size":"1","tradeId":"x","tradePrice":"1","fee":"0.0512345678901","cashFlow":"-0.123456789","transactionTime":"1700000000000"}`
+	if err := json.Unmarshal([]byte(line), &e); err != nil {
+		t.Fatal(err)
+	}
+	if d, err := deal(e); err != nil || d.Fee.String() != "-0.05123457" || d.Profit.String() != "-0.12345679" {
+		t.Errorf("%+v, %v", d, err)
 	}
 }
