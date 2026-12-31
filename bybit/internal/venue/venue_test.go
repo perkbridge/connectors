@@ -3,6 +3,7 @@ package venue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -306,6 +307,44 @@ func TestLateOrder(t *testing.T) {
 	}
 	if s, err := look(now, []order{{OrderID: "o", OrderLinkID: ref(1), OrderStatus: "Filled", CumExecQty: n("2"), CreatedTime: millis{now}}}, "2", "1"); err == nil {
 		t.Errorf("an order with half its executions: %s, want an error", s)
+	}
+}
+
+// Bybit can show an order as filled some seconds before its executions. Find
+// waits for them, and says in time that it does not know when they do not come.
+func TestFindWaitsForExecutions(t *testing.T) {
+	for _, c := range []struct {
+		name           string
+		late, deadline time.Duration
+		found          bool
+	}{
+		{"they come", 3 * time.Second, 10 * time.Second, true},
+		{"they do not come in time", time.Hour, 3 * time.Second, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			connect(t, r, demo)
+			f.late = c.late
+			if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: connector.MustDecimal("0.01")}); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), c.deadline)
+			defer cancel()
+			got, err := r.Connector.Find(ctx, ref(1), time.Now().Add(-time.Hour))
+			if ctx.Err() != nil {
+				t.Error("Find took all of its time")
+			}
+			if !c.found {
+				if !errors.Is(err, errMoving) {
+					t.Errorf("%+v, %v, want %v", got, err, errMoving)
+				}
+				return
+			}
+			if err != nil || len(got.Orders) != 1 || got.Orders[0].State != connector.StateFilled || len(got.Orders[0].Executions) != 1 || len(got.Orders[0].PositionIDs) != 1 {
+				t.Errorf("%+v, %v", got, err)
+			}
+		})
 	}
 }
 
