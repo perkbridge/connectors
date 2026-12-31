@@ -60,6 +60,10 @@ orders add to it.
   as they are, and the platform does not show them.
 - Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
+- Bybit can show an order as filled seconds before it shows the executions. The
+  connector waits up to 6 seconds for them after an order, and then says that the
+  result is uncertain. A search for an order looks again for about 1.5 seconds
+  only. The platform asks again by itself in both cases.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
   held up longer is refused instead of done late.
 - Changing one stop of a position sends the other one again with its old price.
@@ -86,7 +90,8 @@ with a demo account before the first release:
 - whether a demo key can be asked for its rights and its UID;
 - that `tradeId` in the transaction log is the `execId` of the execution;
 - how a trade that turns a position appears in the transaction log;
-- how fast an order, its executions and its log line show;
+- how fast an order, its executions and its log line show. On 2026-12-31 a demo
+  account did not agree with itself within the first search after an order;
 - that `openTime` of a position changes only when it is opened again;
 - the code for "position mode does not match" and for changes that change nothing;
 - that lines of a liquidation or of automatic deleveraging have all fields. One

@@ -3,6 +3,7 @@ package venue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -306,6 +307,56 @@ func TestLateOrder(t *testing.T) {
 	}
 	if s, err := look(now, []order{{OrderID: "o", OrderLinkID: ref(1), OrderStatus: "Filled", CumExecQty: n("2"), CreatedTime: millis{now}}}, "2", "1"); err == nil {
 		t.Errorf("an order with half its executions: %s, want an error", s)
+	}
+}
+
+// An order whose executions show seconds later is reported as filled, with them.
+func TestPlaceWaitsForExecutions(t *testing.T) {
+	t.Parallel()
+	r, f := build(t)
+	connect(t, r, demo)
+	f.late = 4500 * time.Millisecond
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	o := r.Connector.Place(ctx, connector.OrderRequest{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, TIF: connector.IOC, Volume: connector.MustDecimal("0.01")})
+	if o.Status() != "filled" || len(f.b.Orders()) != 1 {
+		t.Errorf("%+v with %d orders", o, len(f.b.Orders()))
+	}
+}
+
+// Bybit can show an order as filled a moment before its executions. Find looks
+// again for a short time only, because a close can be waiting for it.
+func TestFindWaitsForExecutions(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		late  time.Duration
+		found bool
+	}{
+		{"they come", time.Second, true},
+		{"they do not come", time.Hour, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r, f := build(t)
+			connect(t, r, demo)
+			f.late = c.late
+			if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: connector.MustDecimal("0.01")}); err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			got, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Hour))
+			if took := time.Since(began); took > 3*time.Second {
+				t.Errorf("it took %s", took)
+			}
+			if !c.found {
+				if !errors.Is(err, errMoving) {
+					t.Errorf("%+v, %v, want %v", got, err, errMoving)
+				}
+				return
+			}
+			if err != nil || len(got.Orders) != 1 || got.Orders[0].State != connector.StateFilled || len(got.Orders[0].Executions) != 1 || len(got.Orders[0].PositionIDs) != 1 {
+				t.Errorf("%+v, %v", got, err)
+			}
+		})
 	}
 }
 

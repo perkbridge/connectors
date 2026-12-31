@@ -234,10 +234,15 @@ func failed(err error) connector.Outcome {
 	return connector.Rejected(code, no.Error())
 }
 
-// watch reads an order that Bybit received until it is final, for a few
-// seconds. It reports what Bybit says, or that it does not know.
+// settleTime is how long watch waits for the end of an order. On a demo account
+// the executions showed about five seconds after the order. Not longer: the
+// platform reads and sends nothing else for the account in this time.
+const settleTime = 6 * time.Second
+
+// watch reads an order that Bybit received until it is final, for settleTime at
+// most. It reports what Bybit says, or that it does not know.
 func watch(ctx context.Context, api *client, b createBody, sent time.Time) connector.Outcome {
-	until := time.Now().Add(4 * time.Second)
+	until := time.Now().Add(settleTime)
 	if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
 		until = d.Add(-500 * time.Millisecond)
 	}
@@ -333,11 +338,12 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 	if oldest := now.Add(-reach); since.Before(oldest.Add(-time.Second)) {
 		since = oldest
 	}
-	for range 3 {
+	began := time.Now()
+	for look := 1; ; look++ {
 		// The executions come first: an order that filled was there before, so
 		// the orders, which are read after, must show it.
 		f, err := find(ctx, api, ref, since)
-		if !errors.Is(err, errMoving) {
+		if !errors.Is(err, errMoving) || look >= 3 && time.Since(began) > patience {
 			return f, err
 		}
 		select {
@@ -346,8 +352,12 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
-	return connector.Found{}, errMoving
 }
+
+// patience is how long Find looks again while Bybit's lists do not agree. It is
+// short on purpose: the platform holds back other orders of the account, also a
+// close, while it waits for Find, and asks again by itself.
+const patience = 1500 * time.Millisecond
 
 var errMoving = errors.New("Bybit's orders and executions do not agree yet")
 

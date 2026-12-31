@@ -45,6 +45,8 @@ type fake struct {
 	noLately bool
 	// slow is how long every answer takes.
 	slow time.Duration
+	// late is how long after a trade the list of executions shows it.
+	late time.Duration
 }
 
 func (f *fake) brokers() []*testkit.Broker {
@@ -445,6 +447,9 @@ func (f *fake) fills(q url.Values) (any, error) {
 	}
 	all := []dict{}
 	for _, x := range f.allFills() {
+		if f.b.Now().Sub(x.Time) < f.late {
+			continue
+		}
 		o := orders[x.OrderID]
 		if o == nil { // the order is forgotten; it was for more
 			o = &want{big.NewRat(999, 1), new(big.Rat)}
