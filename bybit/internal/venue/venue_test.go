@@ -310,6 +310,20 @@ func TestLateOrder(t *testing.T) {
 	}
 }
 
+// An order whose executions show seconds later is reported as filled, with them.
+func TestPlaceWaitsForExecutions(t *testing.T) {
+	t.Parallel()
+	r, f := build(t)
+	connect(t, r, demo)
+	f.late = 5 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	o := r.Connector.Place(ctx, connector.OrderRequest{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, TIF: connector.IOC, Volume: connector.MustDecimal("0.01")})
+	if o.Status() != "filled" || len(f.b.Orders()) != 1 {
+		t.Errorf("%+v with %d orders", o, len(f.b.Orders()))
+	}
+}
+
 // Bybit can show an order as filled a moment before its executions. Find looks
 // again for a short time only, because a close can be waiting for it.
 func TestFindWaitsForExecutions(t *testing.T) {

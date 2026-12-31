@@ -234,10 +234,14 @@ func failed(err error) connector.Outcome {
 	return connector.Rejected(code, no.Error())
 }
 
-// watch reads an order that Bybit received until it is final, for a few
-// seconds. It reports what Bybit says, or that it does not know.
+// settleTime is how long watch waits for the end of an order. On a demo account
+// the executions showed about five seconds after the order.
+const settleTime = 8 * time.Second
+
+// watch reads an order that Bybit received until it is final, for settleTime at
+// most. It reports what Bybit says, or that it does not know.
 func watch(ctx context.Context, api *client, b createBody, sent time.Time) connector.Outcome {
-	until := time.Now().Add(4 * time.Second)
+	until := time.Now().Add(settleTime)
 	if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
 		until = d.Add(-500 * time.Millisecond)
 	}
