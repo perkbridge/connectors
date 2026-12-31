@@ -350,7 +350,21 @@ func (m *millis) UnmarshalJSON(b []byte) error {
 func ms(t time.Time) string { return strconv.FormatInt(t.UnixMilli(), 10) }
 
 // minus is a - b, exact: Bybit's numbers have at most 18 decimals.
+// It has no zeros at the end: the platform reads at most 8 decimals.
 func minus(a, b connector.Decimal) (connector.Decimal, error) {
 	r := a.Rat()
-	return connector.DecimalFromRat(r.Sub(r, b.Rat()), 18)
+	return connector.ParseDecimal(strings.TrimSuffix(strings.TrimRight(r.Sub(r, b.Rat()).FloatString(18), "0"), "."))
+}
+
+// money is an amount for the platform, which reads at most 8 decimals; Bybit
+// can give more.
+func (n num) money() connector.Decimal {
+	if _, frac, _ := strings.Cut(n.String(), "."); len(frac) <= 8 {
+		return n.Decimal
+	}
+	d, err := connector.DecimalFromRat(n.Rat(), 8)
+	if err != nil { // more digits than a decimal can have
+		return n.Decimal
+	}
+	return d
 }
