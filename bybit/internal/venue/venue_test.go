@@ -776,7 +776,7 @@ func TestBook(t *testing.T) {
 	}
 	const base = `"orderId":"1","symbol":"BTCUSDT","side":"Sell","qty":"3","cumExecQty":"1","createdTime":"1700000000000",`
 	p, err := read(`{` + base + `"orderStatus":"Untriggered","orderType":"Limit","price":"10","triggerPrice":"11","timeInForce":"GTC"}`)
-	if err != nil || p.Kind != connector.StopLimit || p.Price.String() != "10" || p.StopPrice.String() != "11" || p.Volume.Cmp(connector.MustDecimal("2")) != 0 {
+	if err != nil || p.Kind != connector.StopLimit || p.Price.String() != "10" || p.StopPrice.String() != "11" || p.Volume.String() != "2" {
 		t.Errorf("%+v, %v", p, err)
 	}
 	p, err = read(`{` + base + `"orderStatus":"New","orderType":"Limit","price":"10","triggerPrice":"","timeInForce":"PostOnly","takeProfit":"0.00"}`)
@@ -855,8 +855,16 @@ func TestMoneyDecimals(t *testing.T) {
 			t.Errorf("%s: %s, want %s", in, got, want)
 		}
 	}
+	for _, c := range [][3]string{{"0", "0", "0"}, {"10", "0", "10"}, {"1.1", "-0.05", "1.15"}, {"0.03", "0.01", "0.02"}} {
+		if d, err := minus(connector.MustDecimal(c[0]), connector.MustDecimal(c[1])); err != nil || d.String() != c[2] {
+			t.Errorf("%s - %s: %s, %v", c[0], c[1], d, err)
+		}
+	}
 	r, _ := build(t)
 	connect(t, r, live)
+	if a, err := r.Connector.Account(t.Context()); err != nil || a.Margin.String() != "0" {
+		t.Errorf("no position: margin %s, %v", a.Margin, err)
+	}
 	r.Server.Inject(testkit.Fault{Path: "/v5/account/wallet-balance", Before: func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","coin":[{"coin":"USDT","walletBalance":"100.123456789","equity":"99.98765432109","totalOrderIM":"0.0000000011","totalPositionIM":"1.1"}]}]}}`)
