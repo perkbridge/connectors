@@ -235,8 +235,9 @@ func failed(err error) connector.Outcome {
 }
 
 // settleTime is how long watch waits for the end of an order. On a demo account
-// the executions showed about five seconds after the order.
-const settleTime = 8 * time.Second
+// the executions showed about five seconds after the order. Not longer: the
+// platform reads and sends nothing else for the account in this time.
+const settleTime = 6 * time.Second
 
 // watch reads an order that Bybit received until it is final, for settleTime at
 // most. It reports what Bybit says, or that it does not know.

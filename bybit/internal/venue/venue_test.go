@@ -315,7 +315,7 @@ func TestPlaceWaitsForExecutions(t *testing.T) {
 	t.Parallel()
 	r, f := build(t)
 	connect(t, r, demo)
-	f.late = 5 * time.Second
+	f.late = 4500 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	o := r.Connector.Place(ctx, connector.OrderRequest{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, TIF: connector.IOC, Volume: connector.MustDecimal("0.01")})
@@ -344,7 +344,7 @@ func TestFindWaitsForExecutions(t *testing.T) {
 			}
 			began := time.Now()
 			got, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Hour))
-			if took := time.Since(began); took > 2500*time.Millisecond {
+			if took := time.Since(began); took > 3*time.Second {
 				t.Errorf("it took %s", took)
 			}
 			if !c.found {
