@@ -124,7 +124,7 @@ func (l *ledger) fill(api *client, from, since time.Time) {
 		for next := from.Add(-time.Millisecond); len(parts) < 2 && !next.Before(since); {
 			to := next
 			parts = append(parts, ask(nil, func() (part, error) {
-				lines, first, err := newest(ctx, api, since, to, maxPages)
+				lines, first, err := newest(ctx, api, since, to, 5*step) // a full week goes on from there
 				return part{lines, first}, err
 			}))
 			want := to.Add(-week)
