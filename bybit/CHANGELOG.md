@@ -13,7 +13,7 @@ In preparation, not released. The first version.
   some seconds, which is normal in a quiet minute. A change of the volumes at
   the best prices now also shows that the price is current. A feed that stands still is found as before.
 - Bybit can show the executions of an order seconds after the order. The
-  connector waits up to 6 seconds for them after an order (4 before; 12 on a demo
+  connector waits up to 6 seconds for them after an order (4 before; 8 on a demo
   account once the order has ended), keeps those it has seen, and a
   search looks again for about 1.5 seconds (half a second before).
 - The margin and the open volume of an order were written with 18 decimals. The

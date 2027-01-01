@@ -311,21 +311,26 @@ func TestLateOrder(t *testing.T) {
 	}
 }
 
-// A demo account can take more than settleTime to show the executions of a close.
+// Only a demo account gets more than settleTime for the executions of a close.
 func TestCloseOnDemoWaitsLonger(t *testing.T) {
 	t.Parallel()
-	r, f := build(t)
-	connect(t, r, demo)
-	vol := connector.MustDecimal("0.01")
-	if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: vol}); err != nil {
-		t.Fatal(err)
-	}
-	f.late = settleTime + 2*time.Second
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	o := r.Connector.Close(ctx, connector.CloseRequest{Reference: ref(2), Symbol: "BTCUSDT", Side: connector.Buy, Volume: vol})
-	if o.Status() != "filled" || len(f.b.Orders()) != 2 {
-		t.Errorf("%+v with %d orders", o, len(f.b.Orders()))
+	for base, want := range map[string]string{demo: "filled", live: "uncertain"} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			connect(t, r, base)
+			vol := connector.MustDecimal("0.01")
+			if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: vol}); err != nil {
+				t.Fatal(err)
+			}
+			f.late = settleTime + time.Second
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			o := r.Connector.Close(ctx, connector.CloseRequest{Reference: ref(2), Symbol: "BTCUSDT", Side: connector.Buy, Volume: vol})
+			if string(o.Status()) != want || len(f.b.Orders()) != 2 {
+				t.Errorf("%+v with %d orders, want %s", o, len(f.b.Orders()), want)
+			}
+		})
 	}
 }
 

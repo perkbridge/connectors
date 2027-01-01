@@ -246,9 +246,9 @@ func failed(err error) connector.Outcome {
 const settleTime = 6 * time.Second
 
 // settleDemo is the same on a demo account for an order that ended and whose
-// executions are still missing: they came later than settleTime there. Only
-// the executions are late then, so the answer is worth the wait.
-const settleDemo = 12 * time.Second
+// executions are still missing: they came later than settleTime there. nile-risk
+// waits 10 seconds for the answer to a close, so this stays below that.
+const settleDemo = 8 * time.Second
 
 // watch reads an order that Bybit received until it is final, for settleTime or
 // settleDemo at most. It reports what Bybit says, or that it does not know.
