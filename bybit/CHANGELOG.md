@@ -4,6 +4,12 @@
 
 In preparation, not released. The first version.
 
+- A refresh of the account asks Bybit for everything at the same time and takes
+  as long as two answers, where it took six. Bars and orders waited behind it.
+- An order was refused for an old price when the best prices had not changed for
+  some seconds, which is normal in a quiet minute. A change of the volumes at
+  the best prices, or a trade at another price, now also shows that the price
+  is current. A feed that stands still is found as before.
 - Bybit can show the executions of an order seconds after the order. The
   connector waits up to 6 seconds for them after an order (4 before), and a
   search looks again for about 1.5 seconds (half a second before).

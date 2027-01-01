@@ -809,6 +809,19 @@ func TestQuoteTime(t *testing.T) {
 	if moved := read(); !moved.Time.After(first.Time) {
 		t.Errorf("a new price has the old time %s", moved.Time)
 	}
+	// The same prices in a market that is alive.
+	before := read()
+	for name, change := range map[string]func(){"volume": func() { f.bidSize = "7.25" }, "trade": func() { f.last = "59999.9" }} {
+		change()
+		now := read()
+		if !now.Time.After(before.Time) || !now.Bid.Equal(before.Bid) || !now.Ask.Equal(before.Ask) {
+			t.Errorf("%s: %+v after %+v", name, now, before)
+		}
+		if still := read(); !still.Time.Equal(now.Time) {
+			t.Errorf("%s: the time went on from %s to %s", name, now.Time, still.Time)
+		}
+		before = now
+	}
 }
 
 func TestSymbols(t *testing.T) {
@@ -880,5 +893,72 @@ func TestMoneyDecimals(t *testing.T) {
 	}
 	if d, err := deal(e); err != nil || d.Fee.String() != "-0.05123457" || d.Profit.String() != "-0.12345679" {
 		t.Errorf("%+v, %v", d, err)
+	}
+}
+
+// refresh is what the platform asks for with every refresh of an account.
+func refresh(t *testing.T, c connector.Connector) (b connector.Book, ps []connector.Position, deals []connector.Deal) {
+	t.Helper()
+	ctx := t.Context()
+	_, err1 := c.Account(ctx)
+	_, err2 := c.Quotes(ctx, []string{"BTCUSDT"})
+	b, err3 := c.Orders(ctx)
+	ps, err4 := c.Positions(ctx)
+	page, err5 := c.Deals(ctx, time.Now().Add(-time.Hour), "")
+	_, err6 := c.(connector.BalanceOpsProvider).BalanceOps(ctx, time.Now().Add(-time.Hour))
+	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+		t.Fatal(err)
+	}
+	return b, ps, page.Deals
+}
+
+// A refresh takes as long as two answers of Bybit, not six: everything that the
+// platform does waits behind it.
+func TestRefreshAsksAtTheSameTime(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	refresh(t, r.Connector) // the symbols and the start of the log are known now
+	f.slow = 200 * time.Millisecond
+	start := time.Now()
+	refresh(t, r.Connector)
+	if took := time.Since(start); took > 3*f.slow {
+		t.Errorf("a refresh took %s with answers after %s", took, f.slow)
+	}
+}
+
+// An answer that was asked for before an order is not used after it, and each
+// refresh shows what is there now.
+func TestRefreshIsNotOld(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	ctx := t.Context()
+	refresh(t, r.Connector)
+	for n := range 3 {
+		if _, err := r.Connector.Account(ctx); err != nil { // starts to read
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if out := r.Connector.Place(ctx, buy(900+n)); out.Status() != "filled" {
+			t.Fatalf("%s %s", out.Status(), out.Text())
+		}
+		want := connector.MustDecimal(fmt.Sprintf("0.0%d", n+1))
+		ps, err := r.Connector.Positions(ctx)
+		if err != nil || len(ps) != 1 || !ps[0].Volume.Equal(want) {
+			t.Fatalf("after order %d: %+v, %v", n, ps, err)
+		}
+		if _, ps, deals := refresh(t, r.Connector); len(ps) != 1 || !ps[0].Volume.Equal(want) || len(deals) != n+1 {
+			t.Fatalf("refresh after order %d: %+v, %d deals", n, ps, len(deals))
+		}
+	}
+	// The second call after one for the account reads again.
+	if _, err := r.Connector.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Connector.Positions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.Server.Inject(testkit.Fault{Path: "/v5/position/list", Before: testkit.Status(http.StatusBadGateway)})
+	if _, err := r.Connector.Positions(ctx); err == nil {
+		t.Error("an answer was used twice")
 	}
 }

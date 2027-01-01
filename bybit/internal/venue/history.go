@@ -259,6 +259,11 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 		if len(m.done) == 0 {
 			fresh = 10 * time.Second // the next page of one read
 		}
+	} else {
+		fresh = c.logAge(ctx, api)
+		c.mu.Lock()
+		c.since = m.at
+		c.mu.Unlock()
 	}
 	lines, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
 	if err != nil {
@@ -349,7 +354,7 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 		return connector.BalanceOps{}, err
 	}
 	from := api.reach(since)
-	lines, err := api.log.read(ctx, api, from, 0, false)
+	lines, err := api.log.read(ctx, api, from, c.logAge(ctx, api), false)
 	if err != nil {
 		return connector.BalanceOps{}, err
 	}

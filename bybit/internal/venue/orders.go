@@ -57,6 +57,13 @@ func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
 	if err != nil {
 		return connector.Book{}, err
 	}
+	if a := take(c, api, func(r *round) **answer[connector.Book] { return &r.orders }); a != nil {
+		return a.wait(ctx)
+	}
+	return c.readOrders(ctx, api)
+}
+
+func (c *Connector) readOrders(ctx context.Context, api *client) (connector.Book, error) {
 	list, err := pages[order](ctx, api, pathOpen, url.Values{"category": {"linear"}, "settleCoin": {"USDT"}, "openOnly": {"0"}, "limit": {"50"}})
 	if err != nil {
 		return connector.Book{}, err

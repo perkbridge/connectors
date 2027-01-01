@@ -47,6 +47,8 @@ type fake struct {
 	slow time.Duration
 	// late is how long after a trade the list of executions shows it.
 	late time.Duration
+	// bidSize and last are the volume at the best bid and the last price.
+	bidSize, last string
 }
 
 func (f *fake) brokers() []*testkit.Broker {
@@ -71,7 +73,7 @@ func (f *fake) allFills() (out []testkit.Fill) {
 }
 
 func newFake(b *testkit.Broker) *fake {
-	f := &fake{b: b, mux: http.NewServeMux(), margin: "REGULAR_MARGIN"}
+	f := &fake{b: b, mux: http.NewServeMux(), margin: "REGULAR_MARGIN", bidSize: "1.5", last: "60000"}
 	f.mux.HandleFunc("GET /v5/market/time", func(w http.ResponseWriter, _ *http.Request) { f.answer(w, map[string]string{"timeSecond": "1"}, nil) })
 	f.get("/v5/market/instruments-info", f.instruments)
 	f.get("/v5/market/tickers", f.tickers)
@@ -281,7 +283,8 @@ func (f *fake) tickers(q url.Values) (any, error) {
 	var all []dict
 	for _, in := range f.b.Instruments() {
 		if s := q.Get("symbol"); s == "" || s == in.Symbol {
-			all = append(all, dict{"symbol": in.Symbol, "bid1Price": in.Bid.String(), "ask1Price": in.Ask.String()})
+			all = append(all, dict{"symbol": in.Symbol, "bid1Price": in.Bid.String(), "ask1Price": in.Ask.String(),
+				"bid1Size": f.bidSize, "ask1Size": "2.5", "lastPrice": f.last, "markPrice": strconv.FormatInt(time.Now().UnixNano(), 10)})
 		}
 	}
 	if len(all) == 0 {
