@@ -7,10 +7,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"math/big"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -226,7 +228,7 @@ func TestStreamFails(t *testing.T) {
 	t.Parallel()
 	for name, s := range map[string]*fakeStream{
 		"no connection": nil, "login refused": {refuseLogin: true}, "topics refused": {refuseTopics: true},
-		"says nothing": {silent: true}, "orders only": {noFills: true}, "other ids": {otherIDs: true, late: 1500 * time.Millisecond},
+		"says nothing": {silent: true}, "orders only": {noFills: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -246,6 +248,119 @@ func TestStreamFails(t *testing.T) {
 	}
 }
 
+// The lists of orders can be behind the stream too. Find then looks again: what
+// the stream said is no answer, and neither is what the lists still say.
+func TestStreamBeforeTheLists(t *testing.T) {
+	t.Parallel()
+	for name, gone := range map[string]bool{"old state": false, "not there": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			f.stream, f.late, f.lateOrders, f.lateGone = &fakeStream{}, time.Hour, 700*time.Millisecond, gone
+			connect(t, r, demo)
+			f.stream.wait(t, 1)
+			if took := openAndClose(t, r, 1); took < 600*time.Millisecond || took > 3*time.Second {
+				t.Errorf("it took %s", took)
+			}
+		})
+	}
+}
+
+// An order that the lists never confirm is an error, not "working" or "filled".
+func TestStreamNeverConfirmed(t *testing.T) {
+	t.Parallel()
+	for name, gone := range map[string]bool{"old state": false, "not there": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			f.stream, f.late, f.lateOrders, f.lateGone = &fakeStream{}, time.Hour, time.Hour, gone
+			connect(t, r, demo)
+			f.stream.wait(t, 1)
+			if o := r.Connector.Place(t.Context(), buy(1)); o.Status() != "filled" {
+				t.Fatalf("%s %s", o.Status(), o.Text())
+			}
+			began := time.Now()
+			got, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Minute))
+			if took := time.Since(began); !errors.Is(err, errMoving) || took > patienceEnded+time.Second {
+				t.Errorf("%+v, %v after %s, want %v", got, err, took, errMoving)
+			}
+		})
+	}
+}
+
+// An order that ends while Find reads is in the history when the open orders did
+// not have it any more, because the history is read after them. "Nothing found"
+// would let the platform send it again.
+func TestFindOrderThatEndsMeanwhile(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, demo)
+	price := connector.MustDecimal("50000")
+	o, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Limit, TIF: connector.GTC, Volume: connector.MustDecimal("0.01"), Price: &price})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.noLately = true
+	f.afterOrders = func() {
+		if err := f.b.Cancel(o.ID); err != nil {
+			t.Error(err)
+		}
+	}
+	if got, err := r.Connector.Find(t.Context(), ref(1), time.Now().Add(-time.Minute)); err == nil && len(got.Orders) != 1 {
+		t.Errorf("%+v: the order is missing", got)
+	}
+}
+
+// A pause that Bybit asks for ends the quick search too.
+func TestFindEndedStopsAtTheLimit(t *testing.T) {
+	r, f := build(t)
+	f.stream = &fakeStream{}
+	connect(t, r, demo)
+	f.stream.wait(t, 1)
+	if o := r.Connector.Place(t.Context(), buy(1)); o.Status() != "filled" {
+		t.Fatalf("%s %s", o.Status(), o.Text())
+	}
+	r.Server.Inject(testkit.Fault{Method: http.MethodGet, Times: -1, Before: func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, "access too frequent")
+	}})
+	before := len(r.Server.Requests())
+	_, err := r.Connector.Find(t.Context(), ref(1), time.Now().Add(-time.Minute))
+	var limit *connector.RateLimitedError
+	if n := len(r.Server.Requests()) - before; !errors.As(err, &limit) || n > 4 {
+		t.Errorf("%v after %d requests", err, n)
+	}
+}
+
+// The stream of a real account and of a demo one have their own addresses.
+func TestStreamAddress(t *testing.T) {
+	for base, host := range map[string]string{live: "stream.bybit.com", demo: "stream-demo.bybit.com"} {
+		if u, err := url.Parse(streams[base]); err != nil || u.Scheme != "wss" || u.Host != host || u.Path != "/v5/private" {
+			t.Errorf("%s: %s", base, streams[base])
+		}
+	}
+}
+
+// What the stream told is forgotten after an hour, also without any order.
+func TestStreamForgets(t *testing.T) {
+	var m fillMemory
+	now := time.Now()
+	for i := range 300 {
+		at := now.Add(time.Duration(i) * time.Minute)
+		r := strconv.Itoa(i)
+		for _, s := range []string{
+			`{"topic":"execution","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"` + r + `","orderLinkId":"` + r + `","execId":"a","execQty":"1","execPrice":"5","orderQty":"1","leavesQty":"0","execTime":"` + ms(at) + `"}]}`,
+			`{"topic":"order","data":[{"category":"linear","symbol":"BTCUSDT","orderId":"` + r + `","orderLinkId":"` + r + `","orderStatus":"Filled","cumExecQty":"1"}]}`,
+		} {
+			if _, err := m.hear([]byte(s), at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(m.seen) > 61 || len(m.over) > 61 || len(m.seen) < 50 {
+		t.Errorf("%d and %d kept", len(m.seen), len(m.over))
+	}
+}
+
 // A search never counts an execution twice when the stream names it otherwise
 // than the list.
 func TestStreamNamesOtherwise(t *testing.T) {
@@ -260,6 +375,15 @@ func TestStreamNamesOtherwise(t *testing.T) {
 	time.Sleep(400 * time.Millisecond)
 	got, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Minute))
 	if err != nil || len(got.Orders) != 1 || len(got.Orders[0].Executions) != 1 || got.Orders[0].Executions[0].ID != f.b.Fills()[0].ID {
+		t.Errorf("%+v, %v, want the execution of the list", got, err)
+	}
+	// From then on the stream confirms nothing.
+	began = time.Now()
+	o := r.Connector.Place(t.Context(), buy(2))
+	if took := time.Since(began); o.Status() != "filled" || took < 250*time.Millisecond {
+		t.Fatalf("%s %s after %s", o.Status(), o.Text(), took)
+	}
+	if got, err := r.Connector.Find(t.Context(), ref(2), began.Add(-time.Minute)); err != nil || len(got.Orders) != 1 || got.Orders[0].Executions[0].ID != f.b.Fills()[1].ID {
 		t.Errorf("%+v, %v, want the execution of the list", got, err)
 	}
 }
@@ -384,41 +508,5 @@ func TestLogAfterChange(t *testing.T) {
 		r.Connector.(connector.Modifier).Modify(t.Context(), connector.ModifyRequest{Reference: "m", TargetKind: connector.TargetPosition, TargetID: "BTCUSDT", SL: &sl})
 	}); n != 0 {
 		t.Errorf("%d more reads of the log after a change of stops", n)
-	}
-}
-
-// A change of stops after the platform read the positions is sent with that
-// list; an older one, or one from before an order, is read again.
-func TestStopsWithTheListJustRead(t *testing.T) {
-	r, _ := build(t)
-	connect(t, r, demo)
-	if o := r.Connector.Place(t.Context(), buy(1)); o.Status() != "filled" {
-		t.Fatalf("%s %s", o.Status(), o.Text())
-	}
-	move := func(sl string) int {
-		t.Helper()
-		before := r.Server.Count(http.MethodGet, "/v5/position/list")
-		d := connector.MustDecimal(sl)
-		r.Connector.(connector.Modifier).Modify(t.Context(), connector.ModifyRequest{Reference: "m", TargetKind: connector.TargetPosition, TargetID: "BTCUSDT", SL: &d})
-		if got := r.Broker.Positions()[0].SL; got == nil || got.Cmp(d) != 0 {
-			t.Errorf("the stop loss is %v, want %s", got, sl)
-		}
-		return r.Server.Count(http.MethodGet, "/v5/position/list") - before
-	}
-	if _, err := r.Connector.Positions(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if n := move("50000"); n != 0 {
-		t.Errorf("%d more reads of the positions", n)
-	}
-	if n := move("51000"); n == 0 {
-		t.Errorf("a change after another one used the old list")
-	}
-	if _, err := r.Connector.Positions(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(1100 * time.Millisecond)
-	if n := move("52000"); n == 0 {
-		t.Errorf("a change used a list of more than a second ago")
 	}
 }

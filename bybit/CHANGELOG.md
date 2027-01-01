@@ -8,9 +8,8 @@ In preparation, not released. The first version.
   not seconds later when the list of executions shows them. Without the stream
   everything works from the lists, as before. **The connector contacts two more
   addresses:** `stream.bybit.com` and `stream-demo.bybit.com`.
-- A search for an order asks for some of its lists at the same time. A change of
-  a stop loss or take profit takes one request less, and the log is not read
-  again after it.
+- A search for an order asks for some of its lists at the same time. After a
+  change of a stop loss or take profit the log is not read again.
 - The trade history of the account could never be read: it asks for two years,
   week by week, and every attempt ran out of time and began again. It is now
   read in the background and kept, and does not hold up anything else.

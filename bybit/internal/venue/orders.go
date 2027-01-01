@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math/big"
 	"net/url"
@@ -271,6 +272,9 @@ func watch(ctx context.Context, api *client, b createBody, sent time.Time) conne
 		select {
 		case o := <-polled:
 			cancel()
+			if heard, ok := api.fills.outcome(b.OrderLinkID, b.Symbol); ok && o.Status() == "uncertain" {
+				return heard // it came while the lists gave up
+			}
 			return o
 		case <-news:
 		}
@@ -357,6 +361,9 @@ type fillMemory struct {
 	seen  map[string][]fill        // by reference
 	over  map[string]ended         // orders that ended, by reference; only from the stream
 	waits map[string]chan struct{} // who waits for news from the stream, by reference
+	// otherwise: the stream named an execution otherwise than the list. Then
+	// orders are confirmed from the lists only.
+	otherwise bool
 }
 
 const fillsFor = time.Hour
@@ -371,18 +378,28 @@ func (m *fillMemory) merge(ref string, some []fill, from, to time.Time) []fill {
 	defer m.mu.Unlock()
 	out := slices.Clone(some)
 	for _, f := range m.seen[ref] {
-		if !slices.ContainsFunc(some, sameFill(f)) && !f.ExecTime.Before(from) && !f.ExecTime.After(to) {
+		if !(f.heard && m.otherwise) && !slices.ContainsFunc(some, sameFill(f)) && !f.ExecTime.Before(from) && !f.ExecTime.After(to) {
 			out = append(out, f)
 		}
 	}
 	old := to.Add(-fillsFor)
 	for _, f := range some {
 		m.keep(ref, f, old)
+		if xs, err := executions(out, f.OrderID); !m.otherwise && err == nil && f.OrderQty.set && sum(xs).Cmp(f.OrderQty.Rat()) > 0 {
+			m.otherwise = true
+			log.Print("Bybit's live stream names executions otherwise than its list: orders are confirmed from the lists")
+		}
 	}
+	m.forget(old)
+	return out
+}
+
+// forget drops what is older. The caller holds m.mu.
+func (m *fillMemory) forget(old time.Time) {
 	maps.DeleteFunc(m.seen, func(_ string, list []fill) bool {
 		return !slices.ContainsFunc(list, func(f fill) bool { return f.ExecTime.After(old) })
 	})
-	return out
+	maps.DeleteFunc(m.over, func(_ string, e ended) bool { return !e.at.After(old) })
 }
 
 // keep remembers an execution. The caller holds m.mu.
@@ -447,14 +464,17 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		since = oldest
 	}
 	began := time.Now()
-	if api.fills.isOver(ref) && len(windows(since, now.Add(time.Minute))) == 1 {
-		if f, ok := findEnded(ctx, api, ref, since); ok {
-			return f, nil
+	wait := patience
+	if over := api.fills.end(ref); over != nil && len(windows(since, now.Add(time.Minute))) == 1 {
+		f, ok, err := findEnded(ctx, api, ref, since)
+		if ok || err != nil {
+			return f, err
 		}
+		wait = patienceEnded
 	}
 	for look := 1; ; look++ {
 		f, err := find(ctx, api, ref, since)
-		if !errors.Is(err, errMoving) || look >= 3 && time.Since(began) > patience {
+		if !errors.Is(err, errMoving) || look >= 3 && time.Since(began) > wait {
 			return f, err
 		}
 		select {
@@ -469,6 +489,10 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 // short on purpose: the platform holds back other orders of the account, also a
 // close, while it waits for Find, and asks again by itself.
 const patience = 1500 * time.Millisecond
+
+// patienceEnded is the same when the stream said that the order is over: it was
+// confirmed at once then, and the lists are behind.
+const patienceEnded = 4 * time.Second
 
 var errMoving = errors.New("Bybit's orders and executions do not agree yet")
 
@@ -490,9 +514,9 @@ func windows(from, to time.Time) (out []window) {
 // moves from one list to another no more, so all of them are asked at the same
 // time, and only for their first page. The answer counts only when they show one
 // order, ended and with all of its executions, so that no other page could add
-// one; otherwise Find goes the long way.
-func findEnded(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, bool) {
-	s := search{ref: ref, now: api.now(), byID: map[string]order{}}
+// one; otherwise Find goes the long way. The error is a rate limit, which ends Find.
+func findEnded(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, bool, error) {
+	s := search{ref: ref, now: api.now(), byID: map[string]order{}, over: api.fills.end(ref)}
 	end := s.now.Add(time.Minute)
 	orders := func(path string, more url.Values) *answer[[]order] {
 		q := url.Values{"category": {"linear"}, "orderLinkId": {ref}, "limit": {"50"}}
@@ -517,15 +541,19 @@ func findEnded(ctx context.Context, api *client, ref string, since time.Time) (c
 		}
 		err = errors.Join(err, bad)
 	}
+	var limit *connector.RateLimitedError
+	if errors.As(err, &limit) {
+		return connector.Found{}, false, err
+	}
 	if err != nil || len(s.ids) != 1 || states[s.byID[s.ids[0]].OrderStatus] == connector.StateWorking {
-		return connector.Found{}, false
+		return connector.Found{}, false, nil
 	}
 	f, err := s.result(since)
-	return f, err == nil && len(f.Orders) == 1
+	return f, err == nil && len(f.Orders) == 1, nil
 }
 
 func find(ctx context.Context, api *client, ref string, since time.Time) (connector.Found, error) {
-	s := search{ref: ref, now: api.now(), byID: map[string]order{}}
+	s := search{ref: ref, now: api.now(), byID: map[string]order{}, over: api.fills.end(ref)}
 	fills := func(from, to time.Time) error {
 		for _, w := range windows(from, to) {
 			some, err := readFills(ctx, api, ref, w.from, w.to)
@@ -599,6 +627,9 @@ type search struct {
 	fills []fill
 	byID  map[string]order
 	ids   []string
+	// over is the end of an order that the stream told of. It is never an
+	// answer, only a reason to look again while the lists are behind it.
+	over *order
 }
 
 func (s *search) add(orders []order) error {
@@ -640,6 +671,9 @@ func (s *search) result(since time.Time) (connector.Found, error) {
 		r := connector.FoundOrder{ID: id, Reference: s.ref, Executions: xs}
 		if ok {
 			r.State, r.Message = states[o.OrderStatus], o.RejectReason
+			if s.over != nil && s.over.OrderID == id && (r.State == connector.StateWorking || o.CumExecQty.Cmp(s.over.CumExecQty.Decimal) < 0) {
+				return connector.Found{}, errMoving
+			}
 			switch d := sum(xs).Cmp(o.CumExecQty.Rat()); {
 			case d < 0 && o.CreatedTime.Before(since):
 				return connector.Found{}, errEarlier
@@ -676,6 +710,9 @@ func (s *search) forgotten(id string, xs []connector.Execution) (connector.Order
 			open = x.LeavesQty
 		}
 		volume = x.OrderQty
+	}
+	if !slices.ContainsFunc(s.fills, func(f fill) bool { return f.OrderID == id && !f.heard }) {
+		return "", errMoving // only the stream told of it so far
 	}
 	filled := sum(xs)
 	if filled.Cmp(volume.Rat()) == 0 {
@@ -782,14 +819,11 @@ func (c *Connector) Modify(ctx context.Context, r connector.ModifyRequest) conne
 // not document what becomes of one that is left out.
 func (c *Connector) moveStops(ctx context.Context, api *client, id string, sl, tp *connector.Decimal) connector.Outcome {
 	symbol := strings.TrimSuffix(id, shortLeg)
-	list := c.justRead(api)
-	if list == nil {
-		var err error
-		if list, err = c.positions(ctx, api, url.Values{"symbol": {symbol}}); err != nil {
-			return notSent(err)
-		}
+	list, err := c.positions(ctx, api, url.Values{"symbol": {symbol}})
+	if err != nil {
+		return notSent(err)
 	}
-	list = slices.DeleteFunc(slices.Clone(list), func(p position) bool { return p.id() != id || p.Size.IsZero() })
+	list = slices.DeleteFunc(list, func(p position) bool { return p.id() != id || p.Size.IsZero() })
 	if len(list) != 1 {
 		return notSent(fmt.Errorf("Bybit has %d positions %s", len(list), id))
 	}

@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"math/big"
 	"slices"
 	"strconv"
@@ -216,6 +215,7 @@ func (m *fillMemory) hear(data []byte, now time.Time) (ready bool, err error) {
 			m.keep(x.OrderLinkID, x.fill, now.Add(-fillsFor))
 			refs = append(refs, x.OrderLinkID)
 		}
+		m.forget(now.Add(-fillsFor))
 		m.mu.Unlock()
 	case "order":
 		var list []struct {
@@ -237,7 +237,7 @@ func (m *fillMemory) hear(data []byte, now time.Time) (ready bool, err error) {
 			m.over[o.OrderLinkID] = ended{o.order, now}
 			refs = append(refs, o.OrderLinkID)
 		}
-		maps.DeleteFunc(m.over, func(_ string, e ended) bool { return now.Sub(e.at) > fillsFor })
+		m.forget(now.Add(-fillsFor))
 		m.mu.Unlock()
 	}
 	m.wake(refs)
@@ -278,11 +278,14 @@ func (m *fillMemory) wake(refs []string) {
 	}
 }
 
-func (m *fillMemory) isOver(ref string) bool {
+// end is the end of the order that the stream told of, or nil.
+func (m *fillMemory) end(ref string) *order {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, ok := m.over[ref]
-	return ok
+	if e, ok := m.over[ref]; ok {
+		return &e.order
+	}
+	return nil
 }
 
 // outcome is the end of an order from the stream alone: that it is over, and
@@ -291,7 +294,7 @@ func (m *fillMemory) outcome(ref, symbol string) (connector.Outcome, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	o, ok := m.over[ref]
-	if !ok || o.Symbol != symbol || o.CumExecQty.IsZero() {
+	if !ok || m.otherwise || o.Symbol != symbol || o.CumExecQty.IsZero() {
 		return connector.Outcome{}, false
 	}
 	xs, err := executionsOf(m.seen[ref], o.OrderID, o.CumExecQty.Rat())

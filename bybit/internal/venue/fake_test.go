@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +36,7 @@ const (
 type fake struct {
 	b   *testkit.Broker
 	mux *http.ServeMux
+	mu  sync.Mutex
 	// noKeyInfo: this is a demo account that cannot be asked about its key.
 	noKeyInfo bool
 	wallet    map[string][]string // more rights of the key
@@ -48,6 +50,12 @@ type fake struct {
 	slow time.Duration
 	// late is how long after a trade the list of executions shows it.
 	late time.Duration
+	// lateOrders is how long after the end of an order its lists show it as it
+	// was before, or, with lateGone, not at all.
+	lateOrders time.Duration
+	lateGone   bool
+	// afterOrders is called once, after the first answer of a list of orders.
+	afterOrders func()
 	// keeps is how old the log may be that is asked for; older is refused. Zero is two years.
 	keeps time.Duration
 	// bidSize is the volume at the best bid, last the price of the last trade.
@@ -91,8 +99,8 @@ func newFake(b *testkit.Broker) *fake {
 	})
 	f.get("/v5/account/wallet-balance", f.balance)
 	f.get("/v5/account/transaction-log", f.log)
-	f.get(pathOpen, f.open)
-	f.get(pathHistory, f.history)
+	f.get(pathOpen, f.once(f.open))
+	f.get(pathHistory, f.once(f.history))
 	f.get(pathFills, f.fills)
 	f.get("/v5/position/list", f.positions)
 	f.post(pathCreate, f.create)
@@ -407,7 +415,14 @@ func (f *fake) open(q url.Values) (any, error) {
 		switch {
 		case id != "" && o.ID != id, id == "" && ref != "" && o.Reference != ref:
 		case o.State == connector.StateWorking, (id != "" || ref != "") && lately:
-			all = append(all, f.order(o))
+			d := f.order(o)
+			if f.behind(o) {
+				if f.lateGone {
+					continue
+				}
+				d["orderStatus"], d["cumExecQty"] = "New", "0"
+			}
+			all = append(all, d)
 		}
 	}
 	if id == "" && ref == "" {
@@ -421,6 +436,24 @@ func (f *fake) open(q url.Values) (any, error) {
 		}
 	}
 	return page(q, all, 20, 50)
+}
+
+func (f *fake) behind(o testkit.Order) bool {
+	return o.State != connector.StateWorking && f.b.Now().Sub(o.Updated) < f.lateOrders
+}
+
+// once calls afterOrders after the answer.
+func (f *fake) once(h func(url.Values) (any, error)) func(url.Values) (any, error) {
+	return func(q url.Values) (any, error) {
+		v, err := h(q)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.afterOrders != nil {
+			f.afterOrders()
+			f.afterOrders = nil
+		}
+		return v, err
+	}
 }
 
 // history leaves out what was cancelled or rejected unless it is asked for, and
@@ -437,7 +470,7 @@ func (f *fake) history(q url.Values) (any, error) {
 		ended := s == "Cancelled" || s == "Rejected"
 		at := o.Created.UnixMilli()
 		switch {
-		case o.State == connector.StateWorking, at < from, at > to, q.Get("orderLinkId") != "" && o.Reference != q.Get("orderLinkId"):
+		case o.State == connector.StateWorking, f.behind(o), at < from, at > to, q.Get("orderLinkId") != "" && o.Reference != q.Get("orderLinkId"):
 		case ended && (!slices.Contains(want, s) || f.b.Now().Sub(o.Updated) > 24*time.Hour), !ended && want[0] != "" && !slices.Contains(want, s):
 		default:
 			all = append(all, f.order(o))
@@ -708,7 +741,7 @@ func build(tb testing.TB) (*testkit.Rig, *fake) {
 type byHost struct{ api, stream *http.Transport }
 
 func (t byHost) RoundTrip(r *http.Request) (*http.Response, error) {
-	if strings.HasPrefix(r.URL.Host, "stream") {
+	if h := r.URL.Host; h == "stream.bybit.com" || h == "stream-demo.bybit.com" {
 		return t.stream.RoundTrip(r)
 	}
 	return t.api.RoundTrip(r)

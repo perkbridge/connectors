@@ -206,7 +206,8 @@ func (c *Connector) takeQuotes(api *client, symbols []string) *answer[[]connecto
 // logAge is how old the transaction log may be for a call of this refresh: read
 // since the round began. Zero means that it has to be read now. It waits for a
 // read of the round that still runs. A change of stops or a cancel since then
-// does not matter: it writes nothing into the log.
+// does not matter: neither is a trade. A stop that triggers at once is found
+// with the next refresh, as one that triggers later.
 func (c *Connector) logAge(ctx context.Context, api *client) time.Duration {
 	c.mu.Lock()
 	r := c.round

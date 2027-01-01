@@ -46,7 +46,7 @@ type client struct {
 	// posted counts the requests that change something, when one is sent and
 	// again when it is over.
 	posted atomic.Int64
-	// created counts only those that send an order, which can change the log.
+	// created counts only those that send or move an order, which can trade at once.
 	created atomic.Int64
 
 	mu     sync.Mutex
@@ -126,7 +126,7 @@ func (c *client) post(ctx context.Context, path string, body, out any) error {
 	}
 	c.posted.Add(1)
 	defer c.posted.Add(1)
-	if path == pathCreate {
+	if path == pathCreate || path == pathAmend {
 		c.created.Add(1)
 		defer c.created.Add(1)
 	}

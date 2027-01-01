@@ -47,15 +47,6 @@ type Connector struct {
 	// watched are the symbols of the last calls for quotes and when they came.
 	round   *round
 	watched map[string]time.Time
-	// book is the last list of positions.
-	book positionBook
-}
-
-type positionBook struct {
-	api    *client
-	at     time.Time // when it was asked for
-	posted int64     // api.posted then
-	list   []position
 }
 
 type target struct {
@@ -169,6 +160,9 @@ func (c *Connector) check(ctx context.Context, api *client, uid string) (connect
 	}
 	if err != nil {
 		return connector.Session{}, err
+	}
+	if s.State == connector.Locked {
+		api.stop() // the stream would be refused too
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -478,7 +472,11 @@ type position struct {
 func (c *Connector) positions(ctx context.Context, api *client, q url.Values) ([]position, error) {
 	q.Set("category", "linear")
 	q.Set("limit", "200")
-	list, err := pages[position](ctx, api, "/v5/position/list", q)
+	read := pages[position]
+	if q.Has("symbol") {
+		read = firstPage[position] // a symbol has two positions at most
+	}
+	list, err := read(ctx, api, "/v5/position/list", q)
 	if err != nil {
 		return nil, err
 	}
@@ -518,15 +516,10 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 }
 
 func (c *Connector) readPositions(ctx context.Context, api *client) ([]connector.Position, error) {
-	book := positionBook{api: api, at: time.Now(), posted: api.posted.Load()}
 	list, err := c.positions(ctx, api, url.Values{"settleCoin": {"USDT"}})
 	if err != nil {
 		return nil, err
 	}
-	book.list = list
-	c.mu.Lock()
-	c.book = book
-	c.mu.Unlock()
 	out := []connector.Position{}
 	seen := map[string]bool{}
 	for _, p := range list {
@@ -551,18 +544,6 @@ func (c *Connector) readPositions(ctx context.Context, api *client) ([]connector
 			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &profit, Swap: &connector.Decimal{}})
 	}
 	return out, nil
-}
-
-// justRead returns the positions when the platform read them a moment ago and
-// nothing was sent since, or nil. The platform decides on a change of stops with
-// that list, so the change is sent with the same one.
-func (c *Connector) justRead(api *client) []position {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if b := c.book; b.api == api && b.posted == api.posted.Load() && time.Since(b.at) < time.Second {
-		return b.list
-	}
-	return nil
 }
 
 var sides = map[string]connector.Side{"Buy": connector.Buy, "Sell": connector.Sell}
