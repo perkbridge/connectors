@@ -385,13 +385,34 @@ func (m *fillMemory) merge(ref string, some []fill, from, to time.Time) []fill {
 	old := to.Add(-fillsFor)
 	for _, f := range some {
 		m.keep(ref, f, old)
-		if xs, err := executions(out, f.OrderID); !m.otherwise && err == nil && f.OrderQty.set && sum(xs).Cmp(f.OrderQty.Rat()) > 0 {
-			m.otherwise = true
-			log.Print("Bybit's live stream names executions otherwise than its list: orders are confirmed from the lists")
-		}
+	}
+	if !m.otherwise && namedOtherwise(out) {
+		m.otherwise = true
+		log.Print("Bybit's live stream names executions otherwise than its list: orders are confirmed from the lists")
 	}
 	m.forget(old)
 	return out
+}
+
+// namedOtherwise says that an order has more executions than its volume, with
+// those that only the stream told of. The volume is the largest that one of them
+// names: an order can be changed while it waits.
+func namedOtherwise(fills []fill) bool {
+	for _, h := range fills {
+		if !h.heard {
+			continue
+		}
+		volume := h.OrderQty
+		for _, f := range fills {
+			if f.OrderID == h.OrderID && f.OrderQty.set && f.OrderQty.Cmp(volume.Decimal) > 0 {
+				volume = f.OrderQty
+			}
+		}
+		if xs, err := executions(fills, h.OrderID); err == nil && sum(xs).Cmp(volume.Rat()) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // forget drops what is older. The caller holds m.mu.
@@ -470,7 +491,8 @@ func (c *Connector) Find(ctx context.Context, ref string, since time.Time) (conn
 		if ok || err != nil {
 			return f, err
 		}
-		wait = patienceEnded
+		// Only soon after: a later search must not hold up a close for so long.
+		wait = max(wait, patienceEnded-now.Sub(over.at))
 	}
 	for look := 1; ; look++ {
 		f, err := find(ctx, api, ref, since)
@@ -629,7 +651,7 @@ type search struct {
 	ids   []string
 	// over is the end of an order that the stream told of. It is never an
 	// answer, only a reason to look again while the lists are behind it.
-	over *order
+	over *ended
 }
 
 func (s *search) add(orders []order) error {

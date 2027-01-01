@@ -284,6 +284,10 @@ func TestStreamNeverConfirmed(t *testing.T) {
 			if took := time.Since(began); !errors.Is(err, errMoving) || took > patienceEnded+time.Second {
 				t.Errorf("%+v, %v after %s, want %v", got, err, took, errMoving)
 			}
+			began = time.Now()
+			if _, err := r.Connector.Find(t.Context(), ref(1), began.Add(-time.Minute)); !errors.Is(err, errMoving) || time.Since(began) > patience+time.Second {
+				t.Errorf("a later search: %v after %s", err, time.Since(began))
+			}
 		})
 	}
 }
@@ -336,6 +340,29 @@ func TestStreamAddress(t *testing.T) {
 	for base, host := range map[string]string{live: "stream.bybit.com", demo: "stream-demo.bybit.com"} {
 		if u, err := url.Parse(streams[base]); err != nil || u.Scheme != "wss" || u.Host != host || u.Path != "/v5/private" {
 			t.Errorf("%s: %s", base, streams[base])
+		}
+	}
+}
+
+// Only an execution from the stream can be named otherwise, and the volume of an
+// order that was changed while it waited is the new one.
+func TestNamedOtherwise(t *testing.T) {
+	n := func(s string) num { return num{connector.MustDecimal(s), true} }
+	x := func(id, qty, volume string, heard bool) fill {
+		return fill{OrderID: "o", ExecID: id, ExecQty: n(qty), ExecPrice: n("5"), OrderQty: n(volume), ExecTime: millis{time.Now()}, heard: heard}
+	}
+	for name, c := range map[string]struct {
+		fills []fill
+		want  bool
+	}{
+		"the same":           {[]fill{x("a", "3", "3", false)}, false},
+		"twice":              {[]fill{x("a", "3", "3", false), x("b", "3", "3", true)}, true},
+		"made larger, list":  {[]fill{x("a", "2", "3", false), x("b", "8", "10", false)}, false},
+		"made larger, heard": {[]fill{x("a", "2", "3", true), x("b", "8", "10", false)}, false},
+		"a part is heard":    {[]fill{x("a", "1", "3", false), x("b", "1", "3", true)}, false},
+	} {
+		if got := namedOtherwise(c.fills); got != c.want {
+			t.Errorf("%s: %v", name, got)
 		}
 	}
 }

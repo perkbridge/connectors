@@ -65,7 +65,7 @@ orders add to it.
   once, so the connector listens to it. While the stream is down, the connector
   waits up to 6 seconds for the lists after an order (8 on a demo account,
   which is slower), and then says that the result is uncertain. A search for an order looks again for about 1.5 seconds
-  only. The platform asks again by itself in both cases.
+  only, or for 4 seconds after the stream said that the order is over. The platform asks again by itself in both cases.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
   held up longer is refused instead of done late.
 - Changing one stop of a position sends the other one again with its old price.

@@ -279,11 +279,11 @@ func (m *fillMemory) wake(refs []string) {
 }
 
 // end is the end of the order that the stream told of, or nil.
-func (m *fillMemory) end(ref string) *order {
+func (m *fillMemory) end(ref string) *ended {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e, ok := m.over[ref]; ok {
-		return &e.order
+		return &e
 	}
 	return nil
 }
