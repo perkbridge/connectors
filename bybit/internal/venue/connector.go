@@ -44,11 +44,9 @@ type Connector struct {
 	// quotes are the last ones: Bybit does not tell when a price changed.
 	quotes map[string]lastQuote
 	// round has the answers for the calls that follow [Connector.Account];
-	// watched are the symbols of the last calls for quotes and when they came,
-	// since is how far back the last call for deals went.
+	// watched are the symbols of the last calls for quotes and when they came.
 	round   *round
 	watched map[string]time.Time
-	since   time.Time
 }
 
 type target struct {
@@ -98,9 +96,12 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	}
 	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger()}
 	c.mu.Lock()
+	if c.api != nil {
+		c.api.log.stop()
+	}
 	c.api, c.uid, c.session, c.trading = api, uid, connector.Session{State: connector.Restarting}, false
 	c.hedged, c.pending = nil, nil
-	c.round, c.watched, c.since = nil, nil, time.Time{}
+	c.round, c.watched = nil, nil
 	c.mu.Unlock()
 	if err := api.get(ctx, "/v5/market/time", nil, nil); err != nil { // sets the clock
 		return connector.Session{}, err
@@ -131,6 +132,9 @@ func (c *Connector) Disconnect(context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.session = connector.Session{State: connector.Restarting}
+	if c.api != nil {
+		c.api.log.stop()
+	}
 	c.http.CloseIdleConnections()
 	return nil
 }
@@ -270,6 +274,7 @@ func (c *Connector) Account(ctx context.Context) (connector.Account, error) {
 		}
 	}
 	if err := api.get(ctx, "/v5/account/wallet-balance", url.Values{"accountType": {"UNIFIED"}, "coin": {"USDT"}}, &w); err != nil {
+		c.drop()
 		return connector.Account{}, err
 	}
 	if len(w.List) != 1 {
@@ -368,12 +373,7 @@ func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Q
 	if err != nil {
 		return nil, err
 	}
-	var all []connector.Quote
-	if a := c.takeQuotes(api, symbols); a != nil {
-		all, err = a.wait(ctx)
-	} else {
-		all, err = c.readQuotes(ctx, api, symbols)
-	}
+	all, err := use(ctx, c.takeQuotes(api, symbols), func() ([]connector.Quote, error) { return c.readQuotes(ctx, api, symbols) })
 	if err != nil {
 		return nil, err
 	}
@@ -384,8 +384,8 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 	type ticker struct {
 		Symbol               string
 		Bid1Price, Ask1Price num
-		// What else an order or a trade changes, as Bybit wrote it.
-		Bid1Size, Ask1Size, LastPrice string
+		// The volumes at these prices, as Bybit wrote them.
+		Bid1Size, Ask1Size string
 	}
 	queries := []url.Values{{"category": {"linear"}}} // all of them in one answer
 	if len(symbols) <= 3 {
@@ -422,18 +422,18 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 				quality = connector.NoData
 			}
 			q := connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality}
-			out = append(out, c.changed(q, x.Bid1Size+" "+x.Ask1Size+" "+x.LastPrice))
+			out = append(out, c.changed(q, x.Bid1Size+" "+x.Ask1Size))
 		}
 	}
 	return out, nil
 }
 
-// changed gives a quote the time of the last sign of life of its market: a new
-// price, a new volume at that price (book) or a trade at another price. The
-// platform finds a price feed that stands still by it. The price alone is not
-// enough: the best prices of a busy market can stay the same for half a minute
-// while its volumes change all the time, and an order would be refused for an
-// old price. The mark price does not count, it moves also when nobody trades.
+// changed gives a quote the time of the last change of the top of its order
+// book: a new best price, or another volume at it (book). The platform finds a
+// price feed that stands still by it. The price alone is not enough: the best
+// prices of a busy market can stay the same for half a minute while the volumes
+// change all the time, and an order would be refused for an old price. The last
+// trade and the mark price do not count: they can move while the book stands.
 func (c *Connector) changed(q connector.Quote, book string) connector.Quote {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -445,7 +445,7 @@ func (c *Connector) changed(q connector.Quote, book string) connector.Quote {
 	return q
 }
 
-// lastQuote is a quote with the volumes and the last trade it came with.
+// lastQuote is a quote with the volumes it came with.
 type lastQuote struct {
 	connector.Quote
 	book string
@@ -499,10 +499,7 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 	if err != nil {
 		return nil, err
 	}
-	if a := take(c, api, func(r *round) **answer[[]connector.Position] { return &r.positions }); a != nil {
-		return a.wait(ctx)
-	}
-	return c.readPositions(ctx, api)
+	return use(ctx, c.takePositions(api), func() ([]connector.Position, error) { return c.readPositions(ctx, api) })
 }
 
 func (c *Connector) readPositions(ctx context.Context, api *client) ([]connector.Position, error) {

@@ -47,7 +47,7 @@ type fake struct {
 	slow time.Duration
 	// late is how long after a trade the list of executions shows it.
 	late time.Duration
-	// bidSize and last are the volume at the best bid and the last price.
+	// bidSize is the volume at the best bid, last the price of the last trade.
 	bidSize, last string
 }
 

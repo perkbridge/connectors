@@ -28,6 +28,13 @@ const (
 	lookBack = 10 * time.Minute
 	// memory is how much of the log stays here when nobody asks for more.
 	memory = 70 * 24 * time.Hour
+	// deepFor is how long all of it stays after somebody asked for more.
+	deepFor = time.Hour
+	// fillWait is how long a call waits for a long part of the log. Everything
+	// else of the platform waits behind the call.
+	fillWait = time.Second
+	// fillLimit is how long one step of such a part may take.
+	fillLimit = 10 * time.Second
 	// step is how many pages one step reads: few, so that a slow connection too
 	// gets some of them within the two seconds that the platform waits.
 	step = 4
@@ -64,18 +71,103 @@ type ledger struct {
 	// again is where reading the last day again has come, going back; zero when
 	// it is done. checked is when it last began.
 	again, checked time.Time
+	// filling says that [ledger.fill] runs, deep is when the whole log was last
+	// asked for. pause is when it may start again after a rate limit, and stop
+	// ends it with the session.
+	filling     bool
+	deep, pause time.Time
+	life        context.Context
+	stop        context.CancelFunc
 }
+
+// errReading is the answer while a long part of the log is being read.
+var errReading = errors.New("the older transactions are being read from Bybit: ask again in some seconds")
 
 func newLedger() *ledger {
 	l := &ledger{busy: make(chan struct{}, 1)}
+	l.life, l.stop = context.WithCancel(context.Background())
 	l.busy <- struct{}{}
 	return l
 }
 
 // read returns the lines since a time, oldest first. They are at most as old as
 // fresh says. With again, a part of the last day may be read once more. The
-// caller must not change the lines.
+// caller must not change the lines. It returns errReading when they go back too
+// far to wait for.
 func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
+	for start := time.Now(); ; {
+		lines, err := l.readOnce(ctx, api, since, fresh, again)
+		if !errors.Is(err, errReading) || time.Since(start) > fillWait {
+			return lines, err
+		}
+		fresh, again = 2*fillWait, false
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// fill reads the log back to since, a few weeks at the same time, while other
+// calls use what is there. It stops at an error; the next call goes on there.
+func (l *ledger) fill(api *client, from, since time.Time) {
+	type part struct {
+		lines []entry
+		from  time.Time
+	}
+	for from.After(since) {
+		ctx, cancel := context.WithTimeout(l.life, fillLimit)
+		// Few at the same time, so that the other requests have room.
+		var parts []*answer[part]
+		var wants []time.Time // where each of them starts, when it is whole
+		for next := from.Add(-time.Millisecond); len(parts) < 2 && !next.Before(since); {
+			to := next
+			parts = append(parts, ask(nil, func() (part, error) {
+				lines, first, err := newest(ctx, api, since, to, maxPages)
+				return part{lines, first}, err
+			}))
+			want := to.Add(-week)
+			if want.Before(since) {
+				want = since
+			}
+			wants, next = append(wants, want), want.Add(-time.Millisecond)
+		}
+		got := from
+		var lines []entry
+		var limit *connector.RateLimitedError
+		for i, a := range parts {
+			p, err := a.wait(ctx)
+			if err != nil {
+				errors.As(err, &limit)
+				break
+			}
+			lines, got = append(slices.Clip(p.lines), lines...), p.from
+			if !p.from.Equal(wants[i]) {
+				break // the next part does not follow this one
+			}
+		}
+		cancel()
+		<-l.busy
+		if limit != nil {
+			l.pause = time.Now().Add(limit.RetryAfter)
+		}
+		gone := !l.from.Equal(from) // another read went on there, or the log began anew
+		stop := gone || got.Equal(from) || limit != nil
+		if !gone {
+			l.lines, l.from = append(lines, l.lines...), got
+		}
+		if stop || !got.After(since) {
+			l.filling = false
+			l.busy <- struct{}{}
+			return
+		}
+		l.busy <- struct{}{}
+		from = got
+	}
+}
+
+func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -114,6 +206,19 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 			l.readAgain(ctx, api, now)
 		}
 	}
+	// Only for a history that the rules never ask for: an error here would keep
+	// the evidence of this month from them.
+	if now.Sub(since) > memory && (l.from.Sub(since) > memory || l.filling && l.from.After(since)) {
+		l.deep = time.Now()
+		if !l.filling && time.Now().After(l.pause) {
+			l.filling = true
+			go l.fill(api, l.from, since)
+		}
+		return nil, errReading
+	}
+	if now.Sub(since) > memory {
+		l.deep = time.Now()
+	}
 	for l.from.After(since) {
 		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond), step)
 		if err != nil {
@@ -121,7 +226,7 @@ func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh t
 		}
 		l.lines, l.from = append(some, l.lines...), first
 	}
-	if old := now.Add(-memory); l.from.Before(old) && since.After(old) {
+	if old := now.Add(-memory); l.from.Before(old) && since.After(old) && !l.filling && time.Since(l.deep) > deepFor {
 		l.lines, l.from = slices.Clone(l.lines[l.index(old):]), old
 	}
 	return l.lines[l.index(since):], nil
@@ -261,9 +366,6 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 		}
 	} else {
 		fresh = c.logAge(ctx, api)
-		c.mu.Lock()
-		c.since = m.at
-		c.mu.Unlock()
 	}
 	lines, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
 	if err != nil {

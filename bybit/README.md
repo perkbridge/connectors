@@ -73,9 +73,11 @@ orders add to it.
   is found by a second look at the last 24 hours, every 10 minutes or so. One
   that is later than a day is found after the next start.
 - Bybit does not tell when a price changed. The time of a quote is when the
-  connector last saw a change of the best prices, of the volumes at them or of
-  the price of the last trade. A market order to open is refused while that is
+  connector last saw a change of the best prices or of the volumes at them. A market order to open is refused while that is
   longer ago than the account's limit for the age of a quote; closing works.
+- The whole trade history (up to two years) is read in the background when
+  somebody asks for it. The first answer is an error that says so; after about
+  15 seconds it is there. The platform takes at most 10,000 trades.
 - After a start the connector reads the transaction log back to the beginning of
   the month, in steps. With thousands of trades this takes some seconds, and new
   positions wait for it.

@@ -2,6 +2,7 @@ package venue
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -81,7 +82,6 @@ func (c *Connector) begin(ctx context.Context, api *client) {
 		r.symbols = append(r.symbols, s)
 	}
 	slices.Sort(r.symbols)
-	since := c.since
 	if len(r.symbols) > 0 {
 		r.quotes = ask(nil, func() ([]connector.Quote, error) { return c.readQuotes(ctx, api, r.symbols) })
 	}
@@ -91,9 +91,9 @@ func (c *Connector) begin(ctx context.Context, api *client) {
 	r.positions = ask(r.orders.done, func() ([]connector.Position, error) { return c.readPositions(ctx, api) })
 	// Beside them: Bybit writes the log some seconds after a trade anyway. Not
 	// while another read of it still runs.
-	if !since.IsZero() && len(api.log.busy) > 0 {
+	if len(api.log.busy) > 0 {
 		r.log = ask(nil, func() (struct{}, error) {
-			_, err := api.log.read(ctx, api, since, 0, true)
+			_, err := api.log.read(ctx, api, api.now(), 0, true)
 			return struct{}{}, err
 		})
 	}
@@ -133,6 +133,54 @@ func take[T any](c *Connector, api *client, of func(*round) **answer[T]) *answer
 	got := *a
 	*a = nil
 	return got
+}
+
+// use waits for an answer that was taken, or reads when there is none. It also
+// reads when the request of the round failed: that may be over. Not after a rate
+// limit, which asks for a pause.
+func use[T any](ctx context.Context, a *answer[T], read func() (T, error)) (T, error) {
+	if a == nil {
+		return read()
+	}
+	v, err := a.wait(ctx)
+	var limit *connector.RateLimitedError
+	if err == nil || errors.As(err, &limit) || ctx.Err() != nil {
+		return v, err
+	}
+	return read()
+}
+
+// takePositions is take for the positions. They waited for the orders, so only a
+// caller that took those gets them: a close asks for the positions alone, and
+// must not wait for a list of orders.
+func (c *Connector) takePositions(api *client) *answer[[]connector.Position] {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.current(api)
+	if r == nil || r.orders != nil {
+		return nil
+	}
+	a := r.positions
+	r.positions = nil
+	return a
+}
+
+// readOrdersNow reads the orders beside the round. Its positions are not used
+// any more: they can be older.
+func (c *Connector) readOrdersNow(ctx context.Context, api *client) (connector.Book, error) {
+	c.mu.Lock()
+	if r := c.round; r != nil {
+		r.positions = nil
+	}
+	c.mu.Unlock()
+	return c.readOrders(ctx, api)
+}
+
+// drop ends the use of a round.
+func (c *Connector) drop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.round = nil
 }
 
 // takeQuotes is take for the quotes, when the round asked for all the symbols.
