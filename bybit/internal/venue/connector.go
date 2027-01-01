@@ -47,6 +47,15 @@ type Connector struct {
 	// watched are the symbols of the last calls for quotes and when they came.
 	round   *round
 	watched map[string]time.Time
+	// book is the last list of positions.
+	book positionBook
+}
+
+type positionBook struct {
+	api    *client
+	at     time.Time // when it was asked for
+	posted int64     // api.posted then
+	list   []position
 }
 
 type target struct {
@@ -95,9 +104,11 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 		return connector.Session{}, errors.New("the login needs the UID, the API key and the API secret")
 	}
 	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger()}
+	var life context.Context
+	life, api.stop = context.WithCancel(context.Background())
 	c.mu.Lock()
 	if c.api != nil {
-		c.api.log.stop()
+		c.api.end()
 	}
 	c.api, c.uid, c.session, c.trading = api, uid, connector.Session{State: connector.Restarting}, false
 	c.hedged, c.pending = nil, nil
@@ -106,7 +117,11 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	if err := api.get(ctx, "/v5/market/time", nil, nil); err != nil { // sets the clock
 		return connector.Session{}, err
 	}
-	return c.check(ctx, api, uid)
+	s, err := c.check(ctx, api, uid)
+	if err == nil && s.State == connector.Connected {
+		go api.listen(life)
+	}
+	return s, err
 }
 
 // Session implements connector.Connector. From time to time it looks at the key
@@ -133,7 +148,7 @@ func (c *Connector) Disconnect(context.Context) error {
 	defer c.mu.Unlock()
 	c.session = connector.Session{State: connector.Restarting}
 	if c.api != nil {
-		c.api.log.stop()
+		c.api.end()
 	}
 	c.http.CloseIdleConnections()
 	return nil
@@ -503,10 +518,15 @@ func (c *Connector) Positions(ctx context.Context) ([]connector.Position, error)
 }
 
 func (c *Connector) readPositions(ctx context.Context, api *client) ([]connector.Position, error) {
+	book := positionBook{api: api, at: time.Now(), posted: api.posted.Load()}
 	list, err := c.positions(ctx, api, url.Values{"settleCoin": {"USDT"}})
 	if err != nil {
 		return nil, err
 	}
+	book.list = list
+	c.mu.Lock()
+	c.book = book
+	c.mu.Unlock()
 	out := []connector.Position{}
 	seen := map[string]bool{}
 	for _, p := range list {
@@ -531,6 +551,18 @@ func (c *Connector) readPositions(ctx context.Context, api *client) ([]connector
 			SL: p.StopLoss.price(), TP: p.TakeProfit.price(), OpenedAt: opened.Time, Profit: &profit, Swap: &connector.Decimal{}})
 	}
 	return out, nil
+}
+
+// justRead returns the positions when the platform read them a moment ago and
+// nothing was sent since, or nil. The platform decides on a change of stops with
+// that list, so the change is sent with the same one.
+func (c *Connector) justRead(api *client) []position {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if b := c.book; b.api == api && b.posted == api.posted.Load() && time.Since(b.at) < time.Second {
+		return b.list
+	}
+	return nil
 }
 
 var sides = map[string]connector.Side{"Buy": connector.Buy, "Sell": connector.Sell}

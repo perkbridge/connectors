@@ -41,5 +41,6 @@ credentials:
   - {name: api_key, type: secret, label: "API key", required: true}
   - {name: api_secret, type: secret, label: "API secret", required: true}
 network:
-  hosts: []
+  # Bybit's private stream, which tells of orders and fills: demo and real accounts.
+  hosts: ["stream-demo.bybit.com:443", "stream.bybit.com:443"]
 deadlines: {read_s: 10, write_s: 15}

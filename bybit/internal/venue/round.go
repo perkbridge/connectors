@@ -28,9 +28,10 @@ const roundAge = 5 * time.Second
 const watchedFor = 30 * time.Second
 
 type round struct {
-	api    *client
-	start  time.Time
-	posted int64 // api.posted at the start
+	api   *client
+	start time.Time
+	// api.posted and api.created at the start
+	posted, created int64
 
 	symbols   []string
 	quotes    *answer[[]connector.Quote]
@@ -73,7 +74,7 @@ func (c *Connector) begin(ctx context.Context, api *client) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*roundAge)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r := &round{api: api, start: time.Now(), posted: api.posted.Load()}
+	r := &round{api: api, start: time.Now(), posted: api.posted.Load(), created: api.created.Load()}
 	for s, at := range c.watched {
 		if time.Since(at) > watchedFor {
 			delete(c.watched, s)
@@ -204,12 +205,13 @@ func (c *Connector) takeQuotes(api *client, symbols []string) *answer[[]connecto
 
 // logAge is how old the transaction log may be for a call of this refresh: read
 // since the round began. Zero means that it has to be read now. It waits for a
-// read of the round that still runs.
+// read of the round that still runs. A change of stops or a cancel since then
+// does not matter: it writes nothing into the log.
 func (c *Connector) logAge(ctx context.Context, api *client) time.Duration {
 	c.mu.Lock()
-	r := c.current(api)
+	r := c.round
 	c.mu.Unlock()
-	if r == nil {
+	if r == nil || r.api != api || r.created != api.created.Load() || time.Since(r.start) >= roundAge {
 		return 0
 	}
 	if r.log != nil {

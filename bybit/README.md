@@ -60,8 +60,11 @@ orders add to it.
   as they are, and the platform does not show them.
 - Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
-- Bybit can show an order as filled seconds before it shows the executions. The
-  connector waits up to 6 seconds for them after an order (8 on a demo account,
+- Bybit can show an order as filled seconds before its lists show the executions.
+  Its live stream (`stream.bybit.com`, `stream-demo.bybit.com`) tells of them at
+  once, so the connector listens to it. It changes nothing but the time: while
+  the stream is down, the connector
+  waits up to 6 seconds for the lists after an order (8 on a demo account,
   which is slower), and then says that the result is uncertain. A search for an order looks again for about 1.5 seconds
   only. The platform asks again by itself in both cases.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
@@ -97,6 +100,9 @@ with a demo account before the first release:
 - how a trade that turns a position appears in the transaction log;
 - how fast an order, its executions and its log line show. On 2026-12-31 a demo
   account did not agree with itself within the first search after an order;
+- that the live stream of a demo account tells of an execution at once, and with
+  the same `execId` as the list. With another id an order is confirmed from the
+  lists, as slowly as without the stream;
 - that `openTime` of a position changes only when it is opened again;
 - the code for "position mode does not match" and for changes that change nothing;
 - that lines of a liquidation or of automatic deleveraging have all fields. One

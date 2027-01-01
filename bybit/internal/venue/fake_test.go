@@ -3,6 +3,7 @@ package venue
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -51,6 +52,10 @@ type fake struct {
 	keeps time.Duration
 	// bidSize is the volume at the best bid, last the price of the last trade.
 	bidSize, last string
+
+	// stream is what the private stream does, nothing when nil: then it refuses
+	// the connection.
+	stream *fakeStream
 }
 
 func (f *fake) brokers() []*testkit.Broker {
@@ -94,6 +99,7 @@ func newFake(b *testkit.Broker) *fake {
 	f.post(pathAmend, f.amend)
 	f.post(pathCancel, f.cancel)
 	f.post(pathStops, f.stops)
+	f.mux.HandleFunc("GET /v5/private", f.private)
 	return f
 }
 
@@ -673,8 +679,10 @@ func build(tb testing.TB) (*testkit.Rig, *fake) {
 	login := func(key string) connector.Credentials {
 		return connector.NewCredentials(map[string]string{"uid": testUID, "api_key": key, "api_secret": testSecret})
 	}
+	// The stream has its own server: the kit's counts and faults are for the API.
+	private := testkit.NewServer(tb, http.HandlerFunc(f.private))
 	r := &testkit.Rig{
-		Connector: New(s.Transport()), Broker: b, Server: s, Symbol: "BTCUSDT", Volume: d("0.01"),
+		Connector: New(byHost{s.Transport(), private.Transport()}), Broker: b, Server: s, Symbol: "BTCUSDT", Volume: d("0.01"),
 		Env:      connector.Env{Credentials: login(testKey), Params: connector.NewParams(map[string]string{"api_url": live}), RateBudget: 100000},
 		BadLogin: login("ANOTHERKEYxxxx"),
 		Place:    testkit.Endpoint{Method: http.MethodPost, Path: pathCreate},
@@ -692,10 +700,30 @@ func build(tb testing.TB) (*testkit.Rig, *fake) {
 	for _, p := range []string{pathCreate, pathAmend, pathCancel, pathStops} {
 		r.Allowed = append(r.Allowed, testkit.Endpoint{Method: http.MethodPost, Path: p})
 	}
+	tb.Cleanup(func() { _ = r.Connector.Disconnect(context.Background()) })
 	return r, f
 }
 
-// TestRules runs every rule of the test kit.
+// byHost sends what is for the stream to its own server.
+type byHost struct{ api, stream *http.Transport }
+
+func (t byHost) RoundTrip(r *http.Request) (*http.Response, error) {
+	if strings.HasPrefix(r.URL.Host, "stream") {
+		return t.stream.RoundTrip(r)
+	}
+	return t.api.RoundTrip(r)
+}
+
+// TestRules runs every rule of the test kit, without the stream and with it.
 func TestRules(t *testing.T) {
-	testkit.Run(t, func(tb testing.TB) *testkit.Rig { r, _ := build(tb); return r })
+	t.Run("lists", func(t *testing.T) {
+		testkit.Run(t, func(tb testing.TB) *testkit.Rig { r, _ := build(tb); return r })
+	})
+	t.Run("stream", func(t *testing.T) {
+		testkit.Run(t, func(tb testing.TB) *testkit.Rig {
+			r, f := build(tb)
+			f.stream = &fakeStream{}
+			return r
+		})
+	})
 }
