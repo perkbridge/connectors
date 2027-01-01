@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/perkbridge/connector-go/connector"
@@ -57,6 +59,10 @@ func (c *Connector) Orders(ctx context.Context) (connector.Book, error) {
 	if err != nil {
 		return connector.Book{}, err
 	}
+	return use(ctx, take(c, api, func(r *round) **answer[connector.Book] { return &r.orders }), func() (connector.Book, error) { return c.readOrdersNow(ctx, api) })
+}
+
+func (c *Connector) readOrders(ctx context.Context, api *client) (connector.Book, error) {
 	list, err := pages[order](ctx, api, pathOpen, url.Values{"category": {"linear"}, "settleCoin": {"USDT"}, "openOnly": {"0"}, "limit": {"50"}})
 	if err != nil {
 		return connector.Book{}, err
@@ -239,13 +245,23 @@ func failed(err error) connector.Outcome {
 // platform reads and sends nothing else for the account in this time.
 const settleTime = 6 * time.Second
 
-// watch reads an order that Bybit received until it is final, for settleTime at
-// most. It reports what Bybit says, or that it does not know.
+// settleDemo is the same on a demo account for an order that ended and whose
+// executions are still missing: they came later than settleTime there. nile-risk
+// waits 10 seconds for the answer to a close, so this stays below that.
+const settleDemo = 8 * time.Second
+
+// watch reads an order that Bybit received until it is final, for settleTime or
+// settleDemo at most. It reports what Bybit says, or that it does not know.
 func watch(ctx context.Context, api *client, b createBody, sent time.Time) connector.Outcome {
-	until := time.Now().Add(settleTime)
-	if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
-		until = d.Add(-500 * time.Millisecond)
+	began := time.Now()
+	limit := func(wait time.Duration) time.Time {
+		until := began.Add(wait)
+		if d, ok := ctx.Deadline(); ok && d.Add(-500*time.Millisecond).Before(until) {
+			until = d.Add(-500 * time.Millisecond)
+		}
+		return until
 	}
+	until := limit(settleTime)
 	pending := b.TriggerPrice != "" || b.TimeInForce == "GTC"
 	what := "Bybit received the order; it does not show yet"
 	for pause := 50 * time.Millisecond; ; pause = min(2*pause, 500*time.Millisecond) {
@@ -277,6 +293,9 @@ func watch(ctx context.Context, api *client, b createBody, sent time.Time) conne
 					return connector.PartiallyFilled(o.OrderID, x, b.Symbol)
 				}
 				what = "the order ended; its fills do not show yet"
+				if api.base == demo {
+					until = limit(settleDemo)
+				}
 			}
 		}
 		if time.Until(until) < pause {
@@ -291,7 +310,49 @@ func watch(ctx context.Context, api *client, b createBody, sent time.Time) conne
 }
 
 func readFills(ctx context.Context, api *client, ref string, from, to time.Time) ([]fill, error) {
-	return pages[fill](ctx, api, pathFills, url.Values{"category": {"linear"}, "orderLinkId": {ref}, "startTime": {ms(from)}, "endTime": {ms(to)}, "limit": {"100"}})
+	some, err := pages[fill](ctx, api, pathFills, url.Values{"category": {"linear"}, "orderLinkId": {ref}, "startTime": {ms(from)}, "endTime": {ms(to)}, "limit": {"100"}})
+	if err != nil {
+		return nil, err
+	}
+	return api.fills.merge(ref, some, from, to), nil
+}
+
+// fillMemory keeps the executions that Bybit showed in the last hour. An
+// execution never changes, but Bybit can leave one out of an answer after it
+// was in an earlier one; the order then looked unfinished again.
+type fillMemory struct {
+	mu   sync.Mutex
+	seen map[string][]fill // by reference
+}
+
+const fillsFor = time.Hour
+
+// merge adds to an answer what an earlier one had for the same reference and time.
+func (m *fillMemory) merge(ref string, some []fill, from, to time.Time) []fill {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	known := func(list []fill, f fill) bool {
+		return slices.ContainsFunc(list, func(x fill) bool { return x.ExecID == f.ExecID && x.OrderID == f.OrderID })
+	}
+	out := slices.Clone(some)
+	for _, f := range m.seen[ref] {
+		if !known(some, f) && !f.ExecTime.Before(from) && !f.ExecTime.After(to) {
+			out = append(out, f)
+		}
+	}
+	old := to.Add(-fillsFor)
+	for _, f := range some {
+		if f.OrderLinkID == ref && f.ExecID != "" && f.ExecTime.After(old) && !known(m.seen[ref], f) {
+			if m.seen == nil {
+				m.seen = map[string][]fill{}
+			}
+			m.seen[ref] = append(m.seen[ref], f)
+		}
+	}
+	maps.DeleteFunc(m.seen, func(_ string, list []fill) bool {
+		return !slices.ContainsFunc(list, func(f fill) bool { return f.ExecTime.After(old) })
+	})
+	return out
 }
 
 // executions are the fills of one order.

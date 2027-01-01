@@ -311,6 +311,54 @@ func TestLateOrder(t *testing.T) {
 	}
 }
 
+// Only a demo account gets more than settleTime for the executions of a close.
+func TestCloseOnDemoWaitsLonger(t *testing.T) {
+	t.Parallel()
+	for base, want := range map[string]string{demo: "filled", live: "uncertain"} {
+		t.Run(want, func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			connect(t, r, base)
+			vol := connector.MustDecimal("0.01")
+			if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: vol}); err != nil {
+				t.Fatal(err)
+			}
+			f.late = settleTime + time.Second
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			o := r.Connector.Close(ctx, connector.CloseRequest{Reference: ref(2), Symbol: "BTCUSDT", Side: connector.Buy, Volume: vol})
+			if string(o.Status()) != want || len(f.b.Orders()) != 2 {
+				t.Errorf("%+v with %d orders, want %s", o, len(f.b.Orders()), want)
+			}
+		})
+	}
+}
+
+// An execution that Bybit showed once stays known when a later answer lacks it.
+func TestFillsStayKnown(t *testing.T) {
+	now := time.Now()
+	from, to := now.Add(-time.Hour), now.Add(time.Minute)
+	a := fill{OrderID: "o", OrderLinkID: ref(1), ExecID: "a", ExecTime: millis{now}}
+	b := fill{OrderID: "o", OrderLinkID: ref(1), ExecID: "b", ExecTime: millis{now}}
+	var m fillMemory
+	m.merge(ref(1), []fill{a}, from, to)
+	if got := m.merge(ref(1), []fill{b}, from, to); len(got) != 2 {
+		t.Errorf("%+v, want both", got)
+	}
+	if got := m.merge(ref(1), []fill{a, b}, from, to); len(got) != 2 {
+		t.Errorf("%+v, want each once", got)
+	}
+	if got := m.merge(ref(2), nil, from, to); len(got) != 0 {
+		t.Errorf("%+v of another order", got)
+	}
+	if got := m.merge(ref(1), nil, from, now.Add(-time.Minute)); len(got) != 0 {
+		t.Errorf("%+v outside the time asked for", got)
+	}
+	if m.merge(ref(2), nil, from, now.Add(2*time.Hour)); len(m.seen) != 0 {
+		t.Errorf("%+v kept after an hour", m.seen)
+	}
+}
+
 // An order whose executions show seconds later is reported as filled, with them.
 func TestPlaceWaitsForExecutions(t *testing.T) {
 	t.Parallel()
@@ -809,6 +857,24 @@ func TestQuoteTime(t *testing.T) {
 	if moved := read(); !moved.Time.After(first.Time) {
 		t.Errorf("a new price has the old time %s", moved.Time)
 	}
+	// The same prices in a market that is alive.
+	before := read()
+	for name, change := range map[string]func(){"volume": func() { f.bidSize = "7.25" }, "another": func() { f.bidSize = "0.5" }} {
+		change()
+		now := read()
+		if !now.Time.After(before.Time) || !now.Bid.Equal(before.Bid) || !now.Ask.Equal(before.Ask) {
+			t.Errorf("%s: %+v after %+v", name, now, before)
+		}
+		if still := read(); !still.Time.Equal(now.Time) {
+			t.Errorf("%s: the time went on from %s to %s", name, now.Time, still.Time)
+		}
+		before = now
+	}
+	// A trade does not say that the order book is current.
+	f.last = "59999.9"
+	if still := read(); !still.Time.Equal(before.Time) {
+		t.Errorf("a trade moved the time from %s to %s", before.Time, still.Time)
+	}
 }
 
 func TestSymbols(t *testing.T) {
@@ -880,5 +946,241 @@ func TestMoneyDecimals(t *testing.T) {
 	}
 	if d, err := deal(e); err != nil || d.Fee.String() != "-0.05123457" || d.Profit.String() != "-0.12345679" {
 		t.Errorf("%+v, %v", d, err)
+	}
+}
+
+// refresh is what the platform asks for with every refresh of an account.
+func refresh(t *testing.T, c connector.Connector) (b connector.Book, ps []connector.Position, deals []connector.Deal) {
+	t.Helper()
+	ctx := t.Context()
+	_, err1 := c.Account(ctx)
+	_, err2 := c.Quotes(ctx, []string{"BTCUSDT"})
+	b, err3 := c.Orders(ctx)
+	ps, err4 := c.Positions(ctx)
+	page, err5 := c.Deals(ctx, time.Now().Add(-time.Hour), "")
+	_, err6 := c.(connector.BalanceOpsProvider).BalanceOps(ctx, time.Now().Add(-time.Hour))
+	if err := errors.Join(err1, err2, err3, err4, err5, err6); err != nil {
+		t.Fatal(err)
+	}
+	return b, ps, page.Deals
+}
+
+// A refresh takes as long as two answers of Bybit, not six: everything that the
+// platform does waits behind it.
+func TestRefreshAsksAtTheSameTime(t *testing.T) {
+	r, f := build(t)
+	connect(t, r, live)
+	refresh(t, r.Connector) // the symbols and the start of the log are known now
+	f.slow = 200 * time.Millisecond
+	start := time.Now()
+	refresh(t, r.Connector)
+	if took := time.Since(start); took > 3*f.slow {
+		t.Errorf("a refresh took %s with answers after %s", took, f.slow)
+	}
+}
+
+// An answer that was asked for before an order is not used after it, and each
+// refresh shows what is there now.
+func TestRefreshIsNotOld(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	ctx := t.Context()
+	refresh(t, r.Connector)
+	for n := range 3 {
+		if _, err := r.Connector.Account(ctx); err != nil { // starts to read
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		if out := r.Connector.Place(ctx, buy(900+n)); out.Status() != "filled" {
+			t.Fatalf("%s %s", out.Status(), out.Text())
+		}
+		want := connector.MustDecimal(fmt.Sprintf("0.0%d", n+1))
+		ps, err := r.Connector.Positions(ctx)
+		if err != nil || len(ps) != 1 || !ps[0].Volume.Equal(want) {
+			t.Fatalf("after order %d: %+v, %v", n, ps, err)
+		}
+		if _, ps, deals := refresh(t, r.Connector); len(ps) != 1 || !ps[0].Volume.Equal(want) || len(deals) != n+1 {
+			t.Fatalf("refresh after order %d: %+v, %d deals", n, ps, len(deals))
+		}
+	}
+	// The second call after one for the account reads again.
+	refresh(t, r.Connector)
+	r.Server.Inject(testkit.Fault{Path: "/v5/position/list", Before: testkit.Status(http.StatusBadGateway)})
+	if _, err := r.Connector.Positions(ctx); err == nil {
+		t.Error("an answer was used twice")
+	}
+}
+
+// A close asks for the account and the positions only. It must not wait for the
+// open orders, and a fault that is over must not come back.
+func TestCloseDoesNotWaitForOrders(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	ctx := t.Context()
+	if o := r.Connector.Place(ctx, buy(950)); o.Status() != "filled" {
+		t.Fatal(o.Status(), o.Text())
+	}
+	r.Server.Inject(testkit.Fault{Path: pathOpen, Times: -1, Before: func(http.ResponseWriter, *http.Request) { time.Sleep(3 * time.Second) }})
+	start := time.Now()
+	if _, err := r.Connector.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := r.Connector.Positions(ctx); err != nil || len(ps) != 1 || time.Since(start) > 2*time.Second {
+		t.Errorf("%+v, %v after %s", ps, err, time.Since(start))
+	}
+	r.Server.Heal()
+	r.Server.Inject(testkit.Fault{Path: "/v5/position/list", Before: testkit.Status(http.StatusBadGateway)})
+	if _, err := r.Connector.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // the round got the fault
+	if _, err := r.Connector.Orders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err := r.Connector.Positions(ctx); err != nil || len(ps) != 1 {
+		t.Errorf("after the fault: %+v, %v", ps, err)
+	}
+}
+
+// Orders that are read now make the positions of the round too old: an order
+// that was filled in between would be in neither list.
+func TestPositionsAreNotOlderThanOrders(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	ctx := t.Context()
+	if _, err := r.Connector.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	for range 2 { // two readers; the second one asks Bybit
+		if _, err := r.Connector.Orders(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := r.Server.Count(http.MethodGet, "/v5/position/list")
+	if _, err := r.Connector.Positions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.Server.Count(http.MethodGet, "/v5/position/list"); n == before {
+		t.Error("older positions were used")
+	}
+}
+
+// The same when the round failed to read the orders and they are read again.
+func TestPositionsAfterFailedOrders(t *testing.T) {
+	r, _ := build(t)
+	connect(t, r, live)
+	ctx := t.Context()
+	r.Server.Inject(testkit.Fault{Path: pathOpen, Before: testkit.Status(http.StatusBadGateway)})
+	if _, err := r.Connector.Account(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, err := r.Connector.Orders(ctx); err != nil {
+		t.Fatal(err)
+	}
+	before := r.Server.Count(http.MethodGet, "/v5/position/list")
+	if _, err := r.Connector.Positions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.Server.Count(http.MethodGet, "/v5/position/list"); n == before {
+		t.Error("older positions were used")
+	}
+}
+
+// The evidence of this month is there while the whole history is read, also
+// right after a start and when a request of that hangs.
+func TestMonthBesideWholeHistory(t *testing.T) {
+	r, f := build(t)
+	hold(t, f.b, "BTCUSDT", connector.Buy)
+	f.b.Age(20 * 24 * time.Hour)
+	connect(t, r, live)
+	ctx := t.Context()
+	r.Server.Inject(testkit.Fault{Path: "/v5/account/transaction-log", Skip: 3, Times: 2, Before: func(http.ResponseWriter, *http.Request) { time.Sleep(3 * time.Second) }})
+	if _, err := r.Connector.Deals(ctx, time.Unix(1, 0), ""); !errors.Is(err, errReading) {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	p, err := r.Connector.Deals(ctx, time.Now().Add(-31*24*time.Hour), "")
+	if err != nil || len(p.Deals) != 1 || time.Since(start) > 2*time.Second {
+		t.Errorf("%d deals, %v after %s", len(p.Deals), err, time.Since(start))
+	}
+}
+
+// Bybit refuses what is older than it keeps. The history then starts there and
+// says so, and the read ends.
+func TestHistoryStartsWhereBybitRefuses(t *testing.T) {
+	for _, days := range []int{60, 100, 300, 700} {
+		t.Run(strconv.Itoa(days), func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			hold(t, f.b, "BTCUSDT", connector.Buy)
+			f.b.Age(20 * 24 * time.Hour)
+			f.keeps = time.Duration(days) * 24 * time.Hour
+			connect(t, r, demo)
+			var p connector.DealPage
+			var err error
+			for start := time.Now(); time.Since(start) < 20*time.Second; {
+				if p, err = r.Connector.Deals(t.Context(), time.Unix(1, 0), ""); !errors.Is(err, errReading) {
+					break
+				}
+			}
+			if err != nil || len(p.Deals) != 1 {
+				t.Fatalf("%d deals, %v", len(p.Deals), err)
+			}
+			if age := time.Since(p.HistoryFrom); age > f.keeps || age < f.keeps-15*24*time.Hour {
+				t.Errorf("the history starts %s ago, Bybit keeps %s", age, f.keeps)
+			}
+			if next, err := r.Connector.Deals(t.Context(), time.Unix(1, 0), p.NextCursor); err != nil || next.HistoryFrom.Sub(p.HistoryFrom).Abs() > time.Minute {
+				t.Errorf("the next page says %s, %v", next.HistoryFrom, err)
+			}
+			ops, err := r.Connector.(connector.BalanceOpsProvider).BalanceOps(t.Context(), time.Unix(1, 0))
+			if err != nil || !ops.CoveredFrom.Equal(p.HistoryFrom) && ops.CoveredFrom.Sub(p.HistoryFrom).Abs() > time.Minute {
+				t.Errorf("balance operations from %s, %v, deals from %s", ops.CoveredFrom, err, p.HistoryFrom)
+			}
+		})
+	}
+}
+
+// The trade history asks for everything that Bybit keeps. That takes longer
+// than a call may, must not hold up a refresh, and is there a moment later.
+func TestWholeHistory(t *testing.T) {
+	r, f := build(t)
+	hold(t, f.b, "BTCUSDT", connector.Buy)
+	f.b.Age(600 * 24 * time.Hour)
+	connect(t, r, live)
+	f.slow = 20 * time.Millisecond
+	refresh(t, r.Connector)
+	start, tries := time.Now(), 0
+	for {
+		at := time.Now()
+		p, err := r.Connector.Deals(t.Context(), time.Unix(1, 0), "")
+		if took := time.Since(at); took > 2*fillWait+fillWait/2 {
+			t.Fatalf("a call took %s", took)
+		}
+		if err == nil {
+			if len(p.Deals) != 1 {
+				t.Errorf("%d deals", len(p.Deals))
+			}
+			break
+		}
+		if tries++; !errors.Is(err, errReading) || time.Since(start) > 20*time.Second {
+			t.Fatal(err)
+		}
+		at = time.Now()
+		refresh(t, r.Connector)
+		if took := time.Since(at); took > time.Second {
+			t.Errorf("a refresh beside it took %s", took)
+		}
+	}
+	t.Logf("there after %s and %d errors", time.Since(start), tries)
+	// It stays: a refresh does not throw it away.
+	refresh(t, r.Connector)
+	before := r.Server.Count(http.MethodGet, "/v5/account/transaction-log")
+	if p, err := r.Connector.Deals(t.Context(), time.Unix(1, 0), ""); err != nil || len(p.Deals) != 1 {
+		t.Errorf("%d deals, %v", len(p.Deals), err)
+	}
+	if n := r.Server.Count(http.MethodGet, "/v5/account/transaction-log") - before; n > 3 {
+		t.Errorf("%d requests for a history that was read", n)
 	}
 }

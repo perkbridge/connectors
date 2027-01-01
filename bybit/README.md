@@ -61,8 +61,8 @@ orders add to it.
 - Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
 - Bybit can show an order as filled seconds before it shows the executions. The
-  connector waits up to 6 seconds for them after an order, and then says that the
-  result is uncertain. A search for an order looks again for about 1.5 seconds
+  connector waits up to 6 seconds for them after an order (8 on a demo account,
+  which is slower), and then says that the result is uncertain. A search for an order looks again for about 1.5 seconds
   only. The platform asks again by itself in both cases.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
   held up longer is refused instead of done late.
@@ -73,8 +73,13 @@ orders add to it.
   is found by a second look at the last 24 hours, every 10 minutes or so. One
   that is later than a day is found after the next start.
 - Bybit does not tell when a price changed. The time of a quote is when the
-  connector first saw that price. A market order to open is refused while the
-  price is older than the account's limit for the age of a quote; closing works.
+  connector last saw a change of the best prices or of the volumes at them. A market order to open is refused while that is
+  longer ago than the account's limit for the age of a quote; closing works.
+- The whole trade history (up to two years) is read in the background when
+  somebody asks for it. The first answer is an error that says so; after about
+  15 seconds it is there. The platform takes at most 10,000 trades.
+  When Bybit refuses older transactions, the history starts up to a week after
+  the oldest it has.
 - After a start the connector reads the transaction log back to the beginning of
   the month, in steps. With thousands of trades this takes some seconds, and new
   positions wait for it.

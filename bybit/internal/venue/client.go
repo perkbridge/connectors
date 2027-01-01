@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/perkbridge/connector-go/connector"
@@ -40,6 +41,10 @@ type client struct {
 	secret connector.Secret
 	pace   *pacer
 	log    *ledger
+	fills  fillMemory
+	// posted counts the requests that change something, when one is sent and
+	// again when it is over.
+	posted atomic.Int64
 
 	mu     sync.Mutex
 	offset time.Duration // Bybit's clock minus ours
@@ -110,6 +115,8 @@ func (c *client) post(ctx context.Context, path string, body, out any) error {
 	if err != nil {
 		return err
 	}
+	c.posted.Add(1)
+	defer c.posted.Add(1)
 	return c.call(ctx, http.MethodPost, path, "", b, out)
 }
 
