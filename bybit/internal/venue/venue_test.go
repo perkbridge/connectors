@@ -311,6 +311,49 @@ func TestLateOrder(t *testing.T) {
 	}
 }
 
+// A demo account can take more than settleTime to show the executions of a close.
+func TestCloseOnDemoWaitsLonger(t *testing.T) {
+	t.Parallel()
+	r, f := build(t)
+	connect(t, r, demo)
+	vol := connector.MustDecimal("0.01")
+	if _, err := f.b.Submit(testkit.Order{Reference: ref(1), Symbol: "BTCUSDT", Side: connector.Buy, Kind: connector.Market, Volume: vol}); err != nil {
+		t.Fatal(err)
+	}
+	f.late = settleTime + 2*time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	o := r.Connector.Close(ctx, connector.CloseRequest{Reference: ref(2), Symbol: "BTCUSDT", Side: connector.Buy, Volume: vol})
+	if o.Status() != "filled" || len(f.b.Orders()) != 2 {
+		t.Errorf("%+v with %d orders", o, len(f.b.Orders()))
+	}
+}
+
+// An execution that Bybit showed once stays known when a later answer lacks it.
+func TestFillsStayKnown(t *testing.T) {
+	now := time.Now()
+	from, to := now.Add(-time.Hour), now.Add(time.Minute)
+	a := fill{OrderID: "o", OrderLinkID: ref(1), ExecID: "a", ExecTime: millis{now}}
+	b := fill{OrderID: "o", OrderLinkID: ref(1), ExecID: "b", ExecTime: millis{now}}
+	var m fillMemory
+	m.merge(ref(1), []fill{a}, from, to)
+	if got := m.merge(ref(1), []fill{b}, from, to); len(got) != 2 {
+		t.Errorf("%+v, want both", got)
+	}
+	if got := m.merge(ref(1), []fill{a, b}, from, to); len(got) != 2 {
+		t.Errorf("%+v, want each once", got)
+	}
+	if got := m.merge(ref(2), nil, from, to); len(got) != 0 {
+		t.Errorf("%+v of another order", got)
+	}
+	if got := m.merge(ref(1), nil, from, now.Add(-time.Minute)); len(got) != 0 {
+		t.Errorf("%+v outside the time asked for", got)
+	}
+	if m.merge(ref(2), nil, from, now.Add(2*time.Hour)); len(m.seen) != 0 {
+		t.Errorf("%+v kept after an hour", m.seen)
+	}
+}
+
 // An order whose executions show seconds later is reported as filled, with them.
 func TestPlaceWaitsForExecutions(t *testing.T) {
 	t.Parallel()

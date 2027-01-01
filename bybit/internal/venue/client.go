@@ -41,6 +41,7 @@ type client struct {
 	secret connector.Secret
 	pace   *pacer
 	log    *ledger
+	fills  fillMemory
 	// posted counts the requests that change something, when one is sent and
 	// again when it is over.
 	posted atomic.Int64

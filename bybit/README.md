@@ -61,8 +61,8 @@ orders add to it.
 - Orders are searched back for 5 days. An order whose answer was lost longer ago
   than that stays "unknown".
 - Bybit can show an order as filled seconds before it shows the executions. The
-  connector waits up to 6 seconds for them after an order, and then says that the
-  result is uncertain. A search for an order looks again for about 1.5 seconds
+  connector waits up to 6 seconds for them after an order (12 on a demo account,
+  which is slower), and then says that the result is uncertain. A search for an order looks again for about 1.5 seconds
   only. The platform asks again by itself in both cases.
 - A request, also a close, is good for 5 seconds on Bybit's clock. One that is
   held up longer is refused instead of done late.
