@@ -47,6 +47,8 @@ type fake struct {
 	slow time.Duration
 	// late is how long after a trade the list of executions shows it.
 	late time.Duration
+	// keeps is how old the log may be that is asked for; older is refused. Zero is two years.
+	keeps time.Duration
 	// bidSize is the volume at the best bid, last the price of the last trade.
 	bidSize, last string
 }
@@ -473,6 +475,13 @@ func (f *fake) log(q url.Values) (any, error) {
 	from, to, err := f.window(q, 24*time.Hour)
 	if err != nil {
 		return nil, err
+	}
+	keeps := f.keeps
+	if keeps == 0 {
+		keeps = 2 * 365 * 24 * time.Hour
+	}
+	if from < f.b.Now().Add(-keeps).UnixMilli() {
+		return nil, bad("startTime is older than what is kept")
 	}
 	type line struct {
 		at time.Time

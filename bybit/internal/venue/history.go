@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	// kept is how long Bybit keeps the transaction log.
-	kept = 2 * 365 * 24 * time.Hour
+	// kept is how far back the log is read. Bybit keeps two years and refuses
+	// what is older; a day less, because a long read takes its time.
+	kept = (2*365 - 1) * 24 * time.Hour
 	// late is how far back every refresh reads again: Bybit may write a line
 	// some time after the trade.
 	late = 30 * time.Minute
@@ -76,8 +77,12 @@ type ledger struct {
 	// ends it with the session.
 	filling     bool
 	deep, pause time.Time
-	life        context.Context
-	stop        context.CancelFunc
+	// floor is where the log starts when Bybit refused what is older than that
+	// (at refused). why is the error that ended the last fill.
+	floor, refused time.Time
+	why            error
+	life           context.Context
+	stop           context.CancelFunc
 }
 
 // errReading is the answer while a long part of the log is being read.
@@ -136,10 +141,12 @@ func (l *ledger) fill(api *client, from, since time.Time) {
 		got := from
 		var lines []entry
 		var limit *connector.RateLimitedError
+		var why error
 		for i, a := range parts {
 			p, err := a.wait(ctx)
 			if err != nil {
 				errors.As(err, &limit)
+				why = err
 				break
 			}
 			lines, got = append(slices.Clip(p.lines), lines...), p.from
@@ -154,8 +161,11 @@ func (l *ledger) fill(api *client, from, since time.Time) {
 		}
 		gone := !l.from.Equal(from) // another read went on there, or the log began anew
 		stop := gone || got.Equal(from) || limit != nil
-		if !gone {
+		if l.why = why; !gone {
 			l.lines, l.from = append(lines, l.lines...), got
+			if tooOld(why) && got.Before(api.now().Add(-memory)) {
+				l.floor, l.refused, stop = got, time.Now(), true
+			}
 		}
 		if stop || !got.After(since) {
 			l.filling = false
@@ -206,6 +216,12 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 			l.readAgain(ctx, api, now)
 		}
 	}
+	if time.Since(l.refused) > deepFor {
+		l.floor = time.Time{} // ask again: it can have been something else
+	}
+	if since.Before(l.floor) {
+		since = l.floor
+	}
 	// Only for a history that the rules never ask for: an error here would keep
 	// the evidence of this month from them.
 	if now.Sub(since) > memory && (l.from.Sub(since) > memory || l.filling && l.from.After(since)) {
@@ -214,6 +230,9 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 			l.filling = true
 			go l.fill(api, l.from, since)
 		}
+		if l.why != nil {
+			return nil, fmt.Errorf("%w (the last try ended: %v)", errReading, l.why)
+		}
 		return nil, errReading
 	}
 	if now.Sub(since) > memory {
@@ -221,6 +240,10 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 	}
 	for l.from.After(since) {
 		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond), step)
+		if tooOld(err) && l.from.Before(now.Add(-memory)) {
+			l.floor, l.refused = l.from, time.Now()
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -230,6 +253,23 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 		l.lines, l.from = slices.Clone(l.lines[l.index(old):]), old
 	}
 	return l.lines[l.index(since):], nil
+}
+
+// tooOld says that Bybit answered and refused the time that was asked for, with
+// whatever code: not a request too many, a bad clock, its own trouble or the key.
+func tooOld(err error) bool {
+	var e *apiError
+	return errors.As(err, &e) && !loginRefused(err) && !coded(err, 10000, 10002, 10006, 10016, 10018, 10019, 10429)
+}
+
+// start is where the log that [ledger.read] gives for since starts.
+func (l *ledger) start(since time.Time) time.Time {
+	<-l.busy
+	defer func() { l.busy <- struct{}{} }()
+	if since.Before(l.floor) {
+		return l.floor
+	}
+	return since
 }
 
 // readAgain reads a page of the last day once more. It is an extra: what it
@@ -372,7 +412,7 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 		return connector.DealPage{}, err
 	}
 	const most = 1000
-	p := connector.DealPage{HistoryFrom: api.now().Add(-kept)}
+	p := connector.DealPage{HistoryFrom: api.log.start(api.now().Add(-kept))}
 	next := mark{at: m.at, done: slices.Clone(m.done)}
 	twice := map[string]int{}
 	for _, e := range lines {
@@ -460,7 +500,7 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 	if err != nil {
 		return connector.BalanceOps{}, err
 	}
-	out := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: from}
+	out := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: api.log.start(from)}
 	twice := map[string]int{}
 	for _, e := range lines {
 		if e.trade() {

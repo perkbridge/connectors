@@ -1107,6 +1107,38 @@ func TestMonthBesideWholeHistory(t *testing.T) {
 	}
 }
 
+// Bybit refuses what is older than it keeps. The history then starts there and
+// says so, and the read ends.
+func TestHistoryStartsWhereBybitRefuses(t *testing.T) {
+	for _, days := range []int{100, 300, 700} {
+		t.Run(strconv.Itoa(days), func(t *testing.T) {
+			t.Parallel()
+			r, f := build(t)
+			hold(t, f.b, "BTCUSDT", connector.Buy)
+			f.b.Age(20 * 24 * time.Hour)
+			f.keeps = time.Duration(days) * 24 * time.Hour
+			connect(t, r, demo)
+			var p connector.DealPage
+			var err error
+			for start := time.Now(); time.Since(start) < 20*time.Second; {
+				if p, err = r.Connector.Deals(t.Context(), time.Unix(1, 0), ""); !errors.Is(err, errReading) {
+					break
+				}
+			}
+			if err != nil || len(p.Deals) != 1 {
+				t.Fatalf("%d deals, %v", len(p.Deals), err)
+			}
+			if age := time.Since(p.HistoryFrom); age > f.keeps || age < f.keeps-15*24*time.Hour {
+				t.Errorf("the history starts %s ago, Bybit keeps %s", age, f.keeps)
+			}
+			ops, err := r.Connector.(connector.BalanceOpsProvider).BalanceOps(t.Context(), time.Unix(1, 0))
+			if err != nil || !ops.CoveredFrom.Equal(p.HistoryFrom) {
+				t.Errorf("balance operations from %s, %v, deals from %s", ops.CoveredFrom, err, p.HistoryFrom)
+			}
+		})
+	}
+}
+
 // The trade history asks for everything that Bybit keeps. That takes longer
 // than a call may, must not hold up a refresh, and is there a moment later.
 func TestWholeHistory(t *testing.T) {

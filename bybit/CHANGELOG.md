@@ -7,6 +7,8 @@ In preparation, not released. The first version.
 - The trade history of the account could never be read: it asks for two years,
   week by week, and every attempt ran out of time and began again. It is now
   read in the background and kept, and does not hold up anything else.
+  It asks for a day less than the two years that Bybit keeps, and starts where
+  Bybit refuses older transactions.
 - A refresh of the account asks Bybit for everything at the same time and takes
   as long as two answers, where it took six. Bars and orders waited behind it.
 - An order was refused for an old price when the best prices had not changed for
