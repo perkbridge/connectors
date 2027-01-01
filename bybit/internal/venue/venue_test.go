@@ -1110,7 +1110,7 @@ func TestMonthBesideWholeHistory(t *testing.T) {
 // Bybit refuses what is older than it keeps. The history then starts there and
 // says so, and the read ends.
 func TestHistoryStartsWhereBybitRefuses(t *testing.T) {
-	for _, days := range []int{100, 300, 700} {
+	for _, days := range []int{60, 100, 300, 700} {
 		t.Run(strconv.Itoa(days), func(t *testing.T) {
 			t.Parallel()
 			r, f := build(t)
@@ -1131,8 +1131,11 @@ func TestHistoryStartsWhereBybitRefuses(t *testing.T) {
 			if age := time.Since(p.HistoryFrom); age > f.keeps || age < f.keeps-15*24*time.Hour {
 				t.Errorf("the history starts %s ago, Bybit keeps %s", age, f.keeps)
 			}
+			if next, err := r.Connector.Deals(t.Context(), time.Unix(1, 0), p.NextCursor); err != nil || next.HistoryFrom.Sub(p.HistoryFrom).Abs() > time.Minute {
+				t.Errorf("the next page says %s, %v", next.HistoryFrom, err)
+			}
 			ops, err := r.Connector.(connector.BalanceOpsProvider).BalanceOps(t.Context(), time.Unix(1, 0))
-			if err != nil || !ops.CoveredFrom.Equal(p.HistoryFrom) {
+			if err != nil || !ops.CoveredFrom.Equal(p.HistoryFrom) && ops.CoveredFrom.Sub(p.HistoryFrom).Abs() > time.Minute {
 				t.Errorf("balance operations from %s, %v, deals from %s", ops.CoveredFrom, err, p.HistoryFrom)
 			}
 		})

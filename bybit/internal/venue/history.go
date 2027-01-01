@@ -29,6 +29,9 @@ const (
 	lookBack = 10 * time.Minute
 	// memory is how much of the log stays here when nobody asks for more.
 	memory = 70 * 24 * time.Hour
+	// rules is how far back the risk rules can ask: this month, with some room.
+	// What they ask for never starts later than they asked.
+	rules = 35 * 24 * time.Hour
 	// deepFor is how long all of it stays after somebody asked for more.
 	deepFor = time.Hour
 	// fillWait is how long a call waits for a long part of the log. Everything
@@ -97,18 +100,19 @@ func newLedger() *ledger {
 
 // read returns the lines since a time, oldest first. They are at most as old as
 // fresh says. With again, a part of the last day may be read once more. The
-// caller must not change the lines. It returns errReading when they go back too
+// caller must not change the lines. The time is where the log starts when
+// Bybit refused what is older, and zero otherwise. It returns errReading when they go back too
 // far to wait for.
-func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
+func (l *ledger) read(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, time.Time, error) {
 	for start := time.Now(); ; {
-		lines, err := l.readOnce(ctx, api, since, fresh, again)
+		lines, floor, err := l.readOnce(ctx, api, since, fresh, again)
 		if !errors.Is(err, errReading) || time.Since(start) > fillWait {
-			return lines, err
+			return lines, floor, err
 		}
 		fresh, again = 2*fillWait, false
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, time.Time{}, ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -163,7 +167,7 @@ func (l *ledger) fill(api *client, from, since time.Time) {
 		stop := gone || got.Equal(from) || limit != nil
 		if l.why = why; !gone {
 			l.lines, l.from = append(lines, l.lines...), got
-			if tooOld(why) && got.Before(api.now().Add(-memory)) {
+			if tooOld(why) && got.Before(api.now().Add(-rules)) {
 				l.floor, l.refused, stop = got, time.Now(), true
 			}
 		}
@@ -177,10 +181,10 @@ func (l *ledger) fill(api *client, from, since time.Time) {
 	}
 }
 
-func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, error) {
+func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fresh time.Duration, again bool) ([]entry, time.Time, error) {
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, time.Time{}, ctx.Err()
 	case <-l.busy:
 	}
 	defer func() { l.busy <- struct{}{} }()
@@ -202,7 +206,7 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 		for end := now.Add(time.Second); !end.Before(start); {
 			some, first, err := newest(ctx, api, start, end, step)
 			if err != nil {
-				return nil, err
+				return nil, l.floor, err
 			}
 			news, end = append(some, news...), first.Add(-time.Millisecond)
 		}
@@ -231,28 +235,28 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 			go l.fill(api, l.from, since)
 		}
 		if l.why != nil {
-			return nil, fmt.Errorf("%w (the last try ended: %v)", errReading, l.why)
+			return nil, l.floor, fmt.Errorf("%w (the last try ended: %v)", errReading, l.why)
 		}
-		return nil, errReading
+		return nil, l.floor, errReading
 	}
 	if now.Sub(since) > memory {
 		l.deep = time.Now()
 	}
 	for l.from.After(since) {
 		some, first, err := newest(ctx, api, since, l.from.Add(-time.Millisecond), step)
-		if tooOld(err) && l.from.Before(now.Add(-memory)) {
+		if tooOld(err) && l.from.Before(now.Add(-rules)) {
 			l.floor, l.refused = l.from, time.Now()
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, l.floor, err
 		}
 		l.lines, l.from = append(some, l.lines...), first
 	}
 	if old := now.Add(-memory); l.from.Before(old) && since.After(old) && !l.filling && time.Since(l.deep) > deepFor {
 		l.lines, l.from = slices.Clone(l.lines[l.index(old):]), old
 	}
-	return l.lines[l.index(since):], nil
+	return l.lines[l.index(since):], l.floor, nil
 }
 
 // tooOld says that Bybit answered and refused the time that was asked for, with
@@ -260,16 +264,6 @@ func (l *ledger) readOnce(ctx context.Context, api *client, since time.Time, fre
 func tooOld(err error) bool {
 	var e *apiError
 	return errors.As(err, &e) && !loginRefused(err) && !coded(err, 10000, 10002, 10006, 10016, 10018, 10019, 10429)
-}
-
-// start is where the log that [ledger.read] gives for since starts.
-func (l *ledger) start(since time.Time) time.Time {
-	<-l.busy
-	defer func() { l.busy <- struct{}{} }()
-	if since.Before(l.floor) {
-		return l.floor
-	}
-	return since
 }
 
 // readAgain reads a page of the last day once more. It is an extra: what it
@@ -407,12 +401,15 @@ func (c *Connector) Deals(ctx context.Context, since time.Time, cursor string) (
 	} else {
 		fresh = c.logAge(ctx, api)
 	}
-	lines, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
+	lines, floor, err := api.log.read(ctx, api, m.at, fresh, cursor == "")
 	if err != nil {
 		return connector.DealPage{}, err
 	}
 	const most = 1000
-	p := connector.DealPage{HistoryFrom: api.log.start(api.now().Add(-kept))}
+	p := connector.DealPage{HistoryFrom: api.now().Add(-kept)}
+	if floor.After(p.HistoryFrom) {
+		p.HistoryFrom = floor
+	}
 	next := mark{at: m.at, done: slices.Clone(m.done)}
 	twice := map[string]int{}
 	for _, e := range lines {
@@ -496,11 +493,14 @@ func (c *Connector) BalanceOps(ctx context.Context, since time.Time) (connector.
 		return connector.BalanceOps{}, err
 	}
 	from := api.reach(since)
-	lines, err := api.log.read(ctx, api, from, c.logAge(ctx, api), false)
+	lines, floor, err := api.log.read(ctx, api, from, c.logAge(ctx, api), false)
 	if err != nil {
 		return connector.BalanceOps{}, err
 	}
-	out := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: api.log.start(from)}
+	if floor.After(from) {
+		from = floor
+	}
+	out := connector.BalanceOps{Source: connector.SourceTerminal, Complete: true, CoveredFrom: from}
 	twice := map[string]int{}
 	for _, e := range lines {
 		if e.trade() {

@@ -78,7 +78,8 @@ orders add to it.
 - The whole trade history (up to two years) is read in the background when
   somebody asks for it. The first answer is an error that says so; after about
   15 seconds it is there. The platform takes at most 10,000 trades.
-  When Bybit refuses older transactions, the history starts where it refused.
+  When Bybit refuses older transactions, the history starts up to a week after
+  the oldest it has.
 - After a start the connector reads the transaction log back to the beginning of
   the month, in steps. With thousands of trades this takes some seconds, and new
   positions wait for it.

@@ -93,7 +93,7 @@ func (c *Connector) begin(ctx context.Context, api *client) {
 	// while another read of it still runs.
 	if len(api.log.busy) > 0 {
 		r.log = ask(nil, func() (struct{}, error) {
-			_, err := api.log.read(ctx, api, api.now(), 0, true)
+			_, _, err := api.log.read(ctx, api, api.now(), 0, true)
 			return struct{}{}, err
 		})
 	}
