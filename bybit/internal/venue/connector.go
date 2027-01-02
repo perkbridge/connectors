@@ -29,6 +29,8 @@ const (
 // Connector is the connector of one account.
 type Connector struct {
 	http *http.Client
+	// streamHTTP is for the streams in a test, else nil.
+	streamHTTP *http.Client
 
 	mu      sync.Mutex
 	api     *client // nil before Connect
@@ -41,8 +43,9 @@ type Connector struct {
 	// pending are the orders of the last book: a change needs the symbol, which
 	// never changes, and the platform sends the id only.
 	pending map[string]target
-	// quotes are the last ones: Bybit does not tell when a price changed.
-	quotes map[string]lastQuote
+	// quotes are the last ones: Bybit does not tell when a price changed. They
+	// stay when a stream or a login ends.
+	quotes map[string]lastQuotes
 	// round has the answers for the calls that follow [Connector.Account];
 	// watched are the symbols of the last calls for quotes and when they came.
 	round   *round
@@ -63,6 +66,10 @@ var (
 // New returns a connector that sends its requests through t, or through the
 // account's proxy when t is nil.
 func New(t http.RoundTripper) *Connector {
+	var streamHTTP *http.Client
+	if t != nil {
+		streamHTTP = &http.Client{Transport: t}
+	}
 	if t == nil {
 		t = http.DefaultTransport
 		if d, ok := t.(*http.Transport); ok {
@@ -74,11 +81,12 @@ func New(t http.RoundTripper) *Connector {
 		}
 	}
 	return &Connector{
+		streamHTTP: streamHTTP,
 		http: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse // a signed request goes to Bybit only
 		}},
 		session: connector.Session{State: connector.Restarting},
-		quotes:  map[string]lastQuote{},
+		quotes:  map[string]lastQuotes{},
 	}
 }
 
@@ -94,9 +102,8 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	if key.Empty() || secret.Empty() || uid == "" {
 		return connector.Session{}, errors.New("the login needs the UID, the API key and the API secret")
 	}
-	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger()}
-	var life context.Context
-	life, api.stop = context.WithCancel(context.Background())
+	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger(), streamHTTP: c.streamHTTP}
+	api.prices = newPriceFeed(api.now, c.streamed)
 	c.mu.Lock()
 	if c.api != nil {
 		c.api.end()
@@ -110,7 +117,7 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	}
 	s, err := c.check(ctx, api, uid)
 	if err == nil && s.State == connector.Connected {
-		go api.listen(life)
+		api.listen()
 	}
 	return s, err
 }
@@ -162,7 +169,7 @@ func (c *Connector) check(ctx context.Context, api *client, uid string) (connect
 		return connector.Session{}, err
 	}
 	if s.State == connector.Locked {
-		api.stop() // the stream would be refused too
+		api.hush() // the stream would be refused too
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -382,11 +389,19 @@ func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Q
 	if err != nil {
 		return nil, err
 	}
-	all, err := use(ctx, c.takeQuotes(api, symbols), func() ([]connector.Quote, error) { return c.readQuotes(ctx, api, symbols) })
+	symbols = slices.Compact(slices.Sorted(slices.Values(symbols)))
+	c.watch(symbols)
+	known, rest := api.prices.quotes(symbols)
+	if len(rest) == 0 {
+		return known, nil
+	}
+	all, err := use(ctx, c.takeQuotes(api, rest), func() ([]connector.Quote, error) { return c.readQuotes(ctx, api, rest) })
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(all, func(q connector.Quote) bool { return !slices.Contains(symbols, q.Symbol) }), nil
+	all = slices.DeleteFunc(all, func(q connector.Quote) bool { return !slices.Contains(rest, q.Symbol) })
+	api.prices.want(all)
+	return append(known, all...), nil
 }
 
 func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []string) ([]connector.Quote, error) {
@@ -431,7 +446,7 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 				quality = connector.NoData
 			}
 			q := connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality}
-			out = append(out, c.changed(q, x.Bid1Size+" "+x.Ask1Size))
+			out = append(out, c.listed(q, x.Bid1Size+" "+x.Ask1Size))
 		}
 	}
 	return out, nil
@@ -443,14 +458,40 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 // prices of a busy market can stay the same for half a minute while the volumes
 // change all the time, and an order would be refused for an old price. The last
 // trade and the mark price do not count: they can move while the book stands.
-func (c *Connector) changed(q connector.Quote, book string) connector.Quote {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+//
+// The list and the stream are remembered apart: one that stands still keeps its
+// time, also when the other one says something else and both are asked in turn.
+// Where both say the same, the one that spoke last knows better since when: the
+// other may have missed a change.
+func changed(q connector.Quote, book string, own, other *lastQuote) connector.Quote {
+	same := func(l *lastQuote) bool { return l.book == book && l.Bid.Equal(q.Bid) && l.Ask.Equal(q.Ask) }
+	old := own
+	if same(other) && other.seen.After(own.seen) {
+		old = other
+	}
 	// The earlier time, in case our idea of Bybit's clock was ahead then.
-	if old, ok := c.quotes[q.Symbol]; ok && old.book == book && old.Bid.Equal(q.Bid) && old.Ask.Equal(q.Ask) && old.Time.Before(q.Time) {
+	if same(old) && old.Time.Before(q.Time) {
 		q.Time = old.Time
 	}
-	c.quotes[q.Symbol] = lastQuote{q, book}
+	*own = lastQuote{q, book, time.Now()}
+	return q
+}
+
+func (c *Connector) listed(q connector.Quote, book string) connector.Quote {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	last := c.quotes[q.Symbol]
+	q = changed(q, book, &last.list, &last.stream)
+	c.quotes[q.Symbol] = last
+	return q
+}
+
+func (c *Connector) streamed(q connector.Quote, book string) connector.Quote {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	last := c.quotes[q.Symbol]
+	q = changed(q, book, &last.stream, &last.list)
+	c.quotes[q.Symbol] = last
 	return q
 }
 
@@ -458,7 +499,11 @@ func (c *Connector) changed(q connector.Quote, book string) connector.Quote {
 type lastQuote struct {
 	connector.Quote
 	book string
+	seen time.Time // when it last came
 }
+
+// lastQuotes are the last quotes of a symbol from the list and from the stream.
+type lastQuotes struct{ list, stream lastQuote }
 
 type position struct {
 	Symbol, Side                                        string

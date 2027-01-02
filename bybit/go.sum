@@ -1,6 +1,6 @@
 github.com/coder/websocket v1.8.17 h1:nA5x7JVYEZI8GU0EG97skw9fhLA7pmsODOSM8En1JdU=
 github.com/coder/websocket v1.8.17/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
-github.com/perkbridge/connector-go v0.0.0-20261223111043-db343c972cc4 h1:o6RTCUPehAsE5APpzFGrkyjQopq81zEo/OO+D++mbbI=
-github.com/perkbridge/connector-go v0.0.0-20261223111043-db343c972cc4/go.mod h1:WWDlsETdSChoYUZeyLe+Cn+bdgyPOmyJI+7pOachGEg=
+github.com/perkbridge/connector-go v0.0.0-20270102114654-433f55b2f6ac h1:5I1rDTetJFY8vegV/W/6PJceZ6h+V6jJVVESd+a5DrE=
+github.com/perkbridge/connector-go v0.0.0-20270102114654-433f55b2f6ac/go.mod h1:A9Ey/ryXYzLTon02S3L3e4b2XDjUuWXm2u93oiRmsRc=
 github.com/perkbridge/connectors/testkit v0.0.0-20261223014420-2d42521fe24f h1:F8RTjxLUQxju2uNix/8L7OsIMK8S2/TFUncuQEhj39w=
 github.com/perkbridge/connectors/testkit v0.0.0-20261223014420-2d42521fe24f/go.mod h1:MEyjnlHKcorceMV9BoQWBDA6HY0s9a7kg8s5B/Jhr/Y=

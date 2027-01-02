@@ -83,6 +83,7 @@ func (c *Connector) begin(ctx context.Context, api *client) {
 		r.symbols = append(r.symbols, s)
 	}
 	slices.Sort(r.symbols)
+	_, r.symbols = api.prices.quotes(r.symbols)
 	if len(r.symbols) > 0 {
 		r.quotes = ask(nil, func() ([]connector.Quote, error) { return c.readQuotes(ctx, api, r.symbols) })
 	}
@@ -184,16 +185,21 @@ func (c *Connector) drop() {
 	c.round = nil
 }
 
-// takeQuotes is take for the quotes, when the round asked for all the symbols.
-// It also remembers the symbols for the next rounds.
-func (c *Connector) takeQuotes(api *client, symbols []string) *answer[[]connector.Quote] {
+// watch remembers the symbols of a call for the next rounds.
+func (c *Connector) watch(symbols []string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.watched == nil {
 		c.watched = map[string]time.Time{}
 	}
 	for _, s := range symbols {
 		c.watched[s] = time.Now()
 	}
+}
+
+// takeQuotes is take for the quotes, when the round asked for all the symbols.
+func (c *Connector) takeQuotes(api *client, symbols []string) *answer[[]connector.Quote] {
+	c.mu.Lock()
 	r := c.current(api)
 	known := r != nil && !slices.ContainsFunc(symbols, func(s string) bool { return !slices.Contains(r.symbols, s) })
 	c.mu.Unlock()
