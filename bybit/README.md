@@ -74,6 +74,10 @@ orders add to it.
 - A trade that Bybit writes into its transaction log more than 30 minutes late
   is found by a second look at the last 24 hours, every 10 minutes or so. One
   that is later than a day is found after the next start.
+- Prices come from Bybit's live stream (`stream.bybit.com`, which Demo Trading
+  uses too) for up to 50 symbols that somebody asked for in the last 10 minutes.
+  The list of prices answers the first question for a symbol, and whenever the
+  stream is down or has said nothing about the symbol for 4 seconds.
 - Bybit does not tell when a price changed. The time of a quote is when the
   connector last saw a change of the best prices or of the volumes at them. A market order to open is refused while that is
   longer ago than the account's limit for the age of a quote; closing works.
@@ -103,6 +107,9 @@ with a demo account before the first release:
   the same `execId` as the list. With another id the first order is
   confirmed with the id of the stream; the connector then notices and confirms
   from the lists, as slowly as without the stream;
+- that the live stream of prices repeats an unchanged price every 3 seconds also
+  in a quiet market, and for demo accounts shows the prices that their orders
+  fill at. Without the repeats the connector asks the list, as before;
 - that `openTime` of a position changes only when it is opened again;
 - the code for "position mode does not match" and for changes that change nothing;
 - that lines of a liquidation or of automatic deleveraging have all fields. One

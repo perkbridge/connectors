@@ -64,6 +64,8 @@ type fake struct {
 	// stream is what the private stream does, nothing when nil: then it refuses
 	// the connection.
 	stream *fakeStream
+	// prices is the public stream, in the same way.
+	prices *fakePrices
 }
 
 func (f *fake) brokers() []*testkit.Broker {
@@ -713,7 +715,7 @@ func build(tb testing.TB) (*testkit.Rig, *fake) {
 		return connector.NewCredentials(map[string]string{"uid": testUID, "api_key": key, "api_secret": testSecret})
 	}
 	// The stream has its own server: the kit's counts and faults are for the API.
-	private := testkit.NewServer(tb, http.HandlerFunc(f.private))
+	private := testkit.NewServer(tb, http.HandlerFunc(f.streams))
 	r := &testkit.Rig{
 		Connector: New(byHost{s.Transport(), private.Transport()}), Broker: b, Server: s, Symbol: "BTCUSDT", Volume: d("0.01"),
 		Env:      connector.Env{Credentials: login(testKey), Params: connector.NewParams(map[string]string{"api_url": live}), RateBudget: 100000},
@@ -755,7 +757,7 @@ func TestRules(t *testing.T) {
 	t.Run("stream", func(t *testing.T) {
 		testkit.Run(t, func(tb testing.TB) *testkit.Rig {
 			r, f := build(tb)
-			f.stream = &fakeStream{}
+			f.stream, f.prices = &fakeStream{}, &fakePrices{}
 			return r
 		})
 	})

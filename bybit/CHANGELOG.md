@@ -8,6 +8,12 @@ In preparation, not released. The first version.
   not seconds later when the list of executions shows them. Without the stream
   everything works from the lists, as before. **The connector contacts two more
   addresses:** `stream.bybit.com` and `stream-demo.bybit.com`.
+- Prices come from Bybit's live stream, without a request for each refresh. The
+  list answers while the stream is down or silent. No new address: it is
+  `stream.bybit.com` too, now also for demo accounts.
+- The live stream now uses `connector-go`'s own package for it. When Bybit
+  refuses its login or the connection (HTTP 401 or 403), the next try is after
+  10 minutes.
 - A search for an order asks for some of its lists at the same time. After a
   change of a stop loss or take profit the log is not read again.
 - The trade history of the account could never be read: it asks for two years,

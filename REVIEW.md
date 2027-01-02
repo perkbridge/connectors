@@ -23,26 +23,34 @@ Each reviewer answers every point with the file and line.
    5xx, an unreadable answer and "duplicate reference" to `Uncertain`, never to
    `Rejected`. A fill comes only from the broker's own executions.
 2. **Find.** It asks the broker by reference, everywhere the order can be. It
-   uses nothing the connector remembers. A part that failed is an error.
+   uses nothing the connector remembers, with one exception: an execution that
+   the broker's live stream told of may complete an order that the lists show. An
+   order that only the stream knows is an error, never an answer and never
+   "nothing found". A part that failed is an error.
    `CoveredFrom` is what the search really reached. An order the broker forgot is
    proven from the fills. The platform cannot check this point.
-3. **Hosts.** Only the login's own broker is contacted, and every host is in
+3. **Live streams.** A stream only makes an answer come sooner: with it down
+   every method gives the same answers from the lists. Positions, orders, the
+   account, deals and balance operations never come from it. A quote that comes
+   from it ends when the stream says nothing about the symbol for some seconds,
+   and its time is the last change of the price, also after a reconnect.
+4. **Hosts.** Only the login's own broker is contacted, and every host is in
    `connector.yaml`. The user picks an address from a list and types none.
-4. **Nothing unasked.** No order, transfer, withdrawal, leverage or setting that
+5. **Nothing unasked.** No order, transfer, withdrawal, leverage or setting that
    the platform did not ask for, and no second try of an order. The test kit
    sees a second try only within 0.4 s after the call.
-5. **Closing.** Every close can only reduce. It works while the session may only
+6. **Closing.** Every close can only reduce. It works while the session may only
    close. Where the broker takes a deadline with an order, an opening order
    carries one that ends before the platform's own, taken from the broker's
    clock, and a close never carries one. The test kit does not check this.
-6. **Secrets.** No login value in an error, a log line or an address.
-7. **Numbers.** Contract size, tick, lot step and currency of three instruments
+7. **Secrets.** No login value in an error, a log line or an address.
+8. **Numbers.** Contract size, tick, lot step and currency of three instruments
    are compared with the broker's own page. Write down which and when.
-8. **Limits.** `rate_limit_per_second` is well below the broker's limit for one
+9. **Limits.** `rate_limit_per_second` is well below the broker's limit for one
    address. The README says how many accounts per server were tried.
-9. **Dependencies.** Each one beyond the standard library and `connector-go` has
+10. **Dependencies.** Each one beyond the standard library and `connector-go` has
    a reason.
-10. **Changes since the last version** that need an account without positions
+11. **Changes since the last version** that need an account without positions
     are listed in the changelog.
 
 ## 3. At the broker

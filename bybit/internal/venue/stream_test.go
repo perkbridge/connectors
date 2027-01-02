@@ -495,7 +495,7 @@ func TestStreamLog(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	s := said()
-	if strings.Count(s, "\n") != 1 || !strings.Contains(s, "refused the login") || strings.Contains(s, testKey) || strings.Contains(s, testSecret) || strings.Contains(s, testUID) {
+	if strings.Count(s, `"orders"`) != 1 || !strings.Contains(s, "refused the login") || strings.Contains(s, testKey) || strings.Contains(s, testSecret) || strings.Contains(s, testUID) {
 		t.Errorf("the log: %s", s)
 	}
 }

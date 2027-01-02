@@ -6,8 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -15,9 +13,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/coder/websocket"
-
 	"github.com/perkbridge/connector-go/connector"
+	"github.com/perkbridge/connector-go/connector/stream"
 )
 
 // Bybit's private stream tells of an order and its executions when they happen.
@@ -33,131 +30,58 @@ var streams = map[string]string{
 }
 
 const (
-	pingEvery  = 20 * time.Second // what Bybit asks for
-	silence    = 50 * time.Second // no answer to two pings: the connection is dead
-	streamWait = 10 * time.Second // for the connection, the login and the topics
-	// Bybit shuts out an address that connects too often.
-	againFirst, againMost = time.Second, time.Minute
-	// againRefused is the pause after Bybit refused the login of the stream.
-	againRefused = 10 * time.Minute
-	maxMessage   = 4 << 20
+	pingEvery = 20 * time.Second // what Bybit asks for
+	silence   = 50 * time.Second // no answer to two pings: the connection is dead
+	// loginFor is how long a login of the stream is good after it is signed.
+	loginFor = 10 * time.Second
 )
 
-var (
-	errStreamLogin  = errors.New("Bybit refused the login of the stream")
-	errStreamTopics = errors.New("Bybit refused the topics of the stream")
-	errBroken       = errors.New("the connection ended")
+// What ends a stream, for the log.
+const (
+	errTopics = stream.Reason("Bybit refused the topics")
+	errBroken = stream.Reason("the connection ended")
 )
 
-// listen keeps the stream of one login open until ctx ends. The log says when it
-// starts and stops working, not every try.
-func (c *client) listen(ctx context.Context) {
-	said := false
-	on := func() {
-		said = false
-		log.Print("Bybit's live stream of orders is on")
-	}
-	for pause := againFirst; ; pause = min(2*pause, againMost) {
-		began := time.Now()
-		err := c.stream(ctx, on)
-		if time.Since(began) > againMost {
-			pause = againFirst
-		}
-		if errors.Is(err, errStreamLogin) {
-			pause = againRefused
-		}
-		if ctx.Err() == nil && !said {
-			said = true
-			log.Printf("Bybit's live stream of orders is off, fills are read from Bybit's lists until it is back: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(pause):
-		}
-	}
+var ping = stream.Ping{Every: pingEvery, Message: []byte(`{"op":"ping"}`)}
+
+// listen opens the streams of this login, until end.
+func (c *client) listen() {
+	c.prices.use(c.start(
+		stream.Config{URL: prices, Name: "prices", Open: c.prices.open, Message: c.prices.hear, Memory: []stream.Memory{c.prices.latest}}))
+	c.start(
+		stream.Config{URL: streams[c.base], Name: "orders", Open: c.signIn, Message: func(data []byte) error {
+			_, err := c.fills.hear(data, c.now())
+			return err
+		}})
 }
 
-// stream opens the stream, calls on and reads until it breaks. Its errors go to
-// the log: nothing that Bybit wrote is in them, it could repeat a part of the login.
-func (c *client) stream(ctx context.Context, on func()) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	start, started := context.WithTimeout(ctx, streamWait)
-	defer started()
-	conn, res, err := websocket.Dial(start, streams[c.base], &websocket.DialOptions{HTTPClient: c.http})
-	if err != nil {
-		if res != nil && res.Body != nil {
-			_ = res.Body.Close()
-			return fmt.Errorf("no connection (HTTP %d)", res.StatusCode)
-		}
-		return fmt.Errorf("no connection: %w", err) // before the login is sent
+// start opens one stream, or returns nil when this login has ended.
+func (c *client) start(s stream.Config) *stream.Stream {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended {
+		return nil
 	}
-	defer func() { _ = conn.CloseNow() }()
-	conn.SetReadLimit(maxMessage)
+	s.Ping, s.Silence, s.HTTPClient = ping, silence, c.streamHTTP
+	feed, err := stream.Start(s)
+	if err != nil { // only a fault in the code of listen
+		log.Printf("the stream of %s cannot start: %v", s.Name, err)
+		return nil
+	}
+	c.feeds = append(c.feeds, feed)
+	return feed
+}
 
-	expires := strconv.FormatInt(c.now().Add(streamWait).UnixMilli(), 10)
+// signIn signs in and asks for the topics of the private stream.
+func (c *client) signIn(ctx context.Context, conn *stream.Conn) error {
+	expires := strconv.FormatInt(c.now().Add(loginFor).UnixMilli(), 10)
 	mac := hmac.New(sha256.New, c.secret.Bytes())
 	_, _ = io.WriteString(mac, "GET/realtime"+expires)
-	if err := command(start, conn, "auth", c.key.Reveal(), json.Number(expires), hex.EncodeToString(mac.Sum(nil))); err != nil {
-		if errors.Is(err, errRefused) {
-			return errStreamLogin
-		}
+	if err := tell(ctx, conn.Send, "auth", c.key.Reveal(), json.Number(expires), hex.EncodeToString(mac.Sum(nil))); err != nil {
 		return errBroken
 	}
-	if err := tell(start, conn, "subscribe", "order", "execution"); err != nil {
-		return errBroken
-	}
-
-	go func() {
-		defer cancel() // ends the read below
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(pingEvery):
-			}
-			if tell(ctx, conn, "ping") != nil {
-				return
-			}
-		}
-	}()
 	for {
-		read, done := context.WithTimeout(ctx, silence)
-		_, data, err := conn.Read(read)
-		done()
-		if err != nil {
-			return errBroken
-		}
-		switch ready, err := c.fills.hear(data, c.now()); {
-		case err != nil:
-			return err
-		case ready:
-			on()
-		}
-	}
-}
-
-func tell(ctx context.Context, conn *websocket.Conn, op string, args ...any) error {
-	b, err := json.Marshal(struct {
-		Op   string `json:"op"`
-		Args []any  `json:"args,omitempty"`
-	}{op, args})
-	if err != nil {
-		return err
-	}
-	return conn.Write(ctx, websocket.MessageText, b)
-}
-
-var errRefused = errors.New("refused")
-
-// command sends a command and waits for the answer to it.
-func command(ctx context.Context, conn *websocket.Conn, op string, args ...any) error {
-	if err := tell(ctx, conn, op, args...); err != nil {
-		return err
-	}
-	for {
-		_, data, err := conn.Read(ctx)
+		data, err := conn.Read(ctx)
 		if err != nil {
 			return err
 		}
@@ -165,14 +89,38 @@ func command(ctx context.Context, conn *websocket.Conn, op string, args ...any) 
 			Op      string
 			Success *bool
 		}
-		if json.Unmarshal(data, &a) != nil || a.Op != op {
+		if json.Unmarshal(data, &a) != nil || a.Op != "auth" {
 			continue
 		}
 		if a.Success == nil || !*a.Success {
-			return fmt.Errorf("%s: %w", op, errRefused)
+			return stream.ErrRefused
 		}
-		return nil
+		break
 	}
+	if err := tell(ctx, conn.Send, "subscribe", "order", "execution"); err != nil {
+		return errBroken
+	}
+	for {
+		data, err := conn.Read(ctx)
+		if err != nil {
+			return err
+		}
+		if ready, err := c.fills.hear(data, c.now()); err != nil || ready {
+			return err
+		}
+	}
+}
+
+// tell sends a command of Bybit's.
+func tell(ctx context.Context, send func(context.Context, []byte) error, op string, args ...any) error {
+	b, err := json.Marshal(struct {
+		Op   string `json:"op"`
+		Args []any  `json:"args,omitempty"`
+	}{op, args})
+	if err != nil {
+		return err
+	}
+	return send(ctx, b)
 }
 
 // hear keeps what a message of the stream says about orders with a reference. It
@@ -189,7 +137,7 @@ func (m *fillMemory) hear(data []byte, now time.Time) (ready bool, err error) {
 	}
 	if head.Op == "subscribe" && head.Success != nil {
 		if !*head.Success {
-			return false, errStreamTopics
+			return false, errTopics
 		}
 		return true, nil
 	}

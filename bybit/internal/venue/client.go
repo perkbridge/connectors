@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/perkbridge/connector-go/connector"
+	"github.com/perkbridge/connector-go/connector/stream"
 )
 
 const (
@@ -42,7 +43,9 @@ type client struct {
 	pace   *pacer
 	log    *ledger
 	fills  fillMemory
-	stop   context.CancelFunc // ends the stream
+	prices *priceFeed
+	// streamHTTP is how a test reaches the streams; nil is the account's proxy.
+	streamHTTP *http.Client
 	// posted counts the requests that change something, when one is sent and
 	// again when it is over.
 	posted atomic.Int64
@@ -51,12 +54,26 @@ type client struct {
 
 	mu     sync.Mutex
 	offset time.Duration // Bybit's clock minus ours
+	feeds  []*stream.Stream
+	ended  bool
 }
 
 // end stops what runs in the background for this login.
 func (c *client) end() {
-	c.stop()
+	c.hush()
 	c.log.stop()
+}
+
+// hush ends the streams for good.
+func (c *client) hush() {
+	c.mu.Lock()
+	c.ended = true
+	feeds := c.feeds
+	c.feeds = nil
+	c.mu.Unlock()
+	for _, s := range feeds {
+		s.Close()
+	}
 }
 
 // apiError is an answer with a code of Bybit's.
