@@ -42,12 +42,21 @@ type client struct {
 	pace   *pacer
 	log    *ledger
 	fills  fillMemory
+	stop   context.CancelFunc // ends the stream
 	// posted counts the requests that change something, when one is sent and
 	// again when it is over.
 	posted atomic.Int64
+	// created counts only those that send or move an order, which can trade at once.
+	created atomic.Int64
 
 	mu     sync.Mutex
 	offset time.Duration // Bybit's clock minus ours
+}
+
+// end stops what runs in the background for this login.
+func (c *client) end() {
+	c.stop()
+	c.log.stop()
 }
 
 // apiError is an answer with a code of Bybit's.
@@ -117,6 +126,10 @@ func (c *client) post(ctx context.Context, path string, body, out any) error {
 	}
 	c.posted.Add(1)
 	defer c.posted.Add(1)
+	if path == pathCreate || path == pathAmend {
+		c.created.Add(1)
+		defer c.created.Add(1)
+	}
 	return c.call(ctx, http.MethodPost, path, "", b, out)
 }
 
@@ -247,6 +260,11 @@ func pages[T any](ctx context.Context, c *client, path string, q url.Values) ([]
 	if err == nil && more {
 		return nil, fmt.Errorf("%s: more than %d pages", path, maxPages)
 	}
+	return all, err
+}
+
+func firstPage[T any](ctx context.Context, c *client, path string, q url.Values) ([]T, error) {
+	all, _, err := somePages[T](ctx, c, path, q, 1)
 	return all, err
 }
 

@@ -95,9 +95,11 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 		return connector.Session{}, errors.New("the login needs the UID, the API key and the API secret")
 	}
 	api := &client{http: c.http, base: base, key: key, secret: secret, pace: newPacer(env.RateBudget), log: newLedger()}
+	var life context.Context
+	life, api.stop = context.WithCancel(context.Background())
 	c.mu.Lock()
 	if c.api != nil {
-		c.api.log.stop()
+		c.api.end()
 	}
 	c.api, c.uid, c.session, c.trading = api, uid, connector.Session{State: connector.Restarting}, false
 	c.hedged, c.pending = nil, nil
@@ -106,7 +108,11 @@ func (c *Connector) Connect(ctx context.Context, env connector.Env) (connector.S
 	if err := api.get(ctx, "/v5/market/time", nil, nil); err != nil { // sets the clock
 		return connector.Session{}, err
 	}
-	return c.check(ctx, api, uid)
+	s, err := c.check(ctx, api, uid)
+	if err == nil && s.State == connector.Connected {
+		go api.listen(life)
+	}
+	return s, err
 }
 
 // Session implements connector.Connector. From time to time it looks at the key
@@ -133,7 +139,7 @@ func (c *Connector) Disconnect(context.Context) error {
 	defer c.mu.Unlock()
 	c.session = connector.Session{State: connector.Restarting}
 	if c.api != nil {
-		c.api.log.stop()
+		c.api.end()
 	}
 	c.http.CloseIdleConnections()
 	return nil
@@ -154,6 +160,9 @@ func (c *Connector) check(ctx context.Context, api *client, uid string) (connect
 	}
 	if err != nil {
 		return connector.Session{}, err
+	}
+	if s.State == connector.Locked {
+		api.stop() // the stream would be refused too
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -463,7 +472,11 @@ type position struct {
 func (c *Connector) positions(ctx context.Context, api *client, q url.Values) ([]position, error) {
 	q.Set("category", "linear")
 	q.Set("limit", "200")
-	list, err := pages[position](ctx, api, "/v5/position/list", q)
+	read := pages[position]
+	if q.Has("symbol") {
+		read = firstPage[position] // a symbol has two positions at most
+	}
+	list, err := read(ctx, api, "/v5/position/list", q)
 	if err != nil {
 		return nil, err
 	}
