@@ -399,6 +399,12 @@ func (c *Connector) Quotes(ctx context.Context, symbols []string) ([]connector.Q
 	if err != nil {
 		return nil, err
 	}
+	// The stream may have told of a newer price while the list was read.
+	for i, q := range known {
+		if now, ok := api.prices.latest.Get(q.Symbol); ok {
+			known[i] = now
+		}
+	}
 	all = slices.DeleteFunc(all, func(q connector.Quote) bool { return !slices.Contains(rest, q.Symbol) })
 	api.prices.want(all)
 	return append(known, all...), nil
@@ -446,7 +452,7 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 				quality = connector.NoData
 			}
 			q := connector.Quote{Symbol: x.Symbol, Bid: x.Bid1Price.Decimal, Ask: x.Ask1Price.Decimal, Time: at, DataQuality: quality}
-			out = append(out, c.listed(q, x.Bid1Size+" "+x.Ask1Size))
+			out = append(out, c.listed(q, volumes(x.Bid1Size, x.Ask1Size)))
 		}
 	}
 	return out, nil
@@ -461,19 +467,25 @@ func (c *Connector) readQuotes(ctx context.Context, api *client, symbols []strin
 //
 // The list and the stream are remembered apart: one that stands still keeps its
 // time, also when the other one says something else and both are asked in turn.
-// Where both say the same, the one that spoke last knows better since when: the
-// other may have missed a change.
+// But one of them may have missed what the other one saw meanwhile. So where both
+// say the same, the one that spoke last knows since when; and where the other one
+// had a change after this one last spoke, the quote is at least as new as that.
 func changed(q connector.Quote, book string, own, other *lastQuote) connector.Quote {
 	same := func(l *lastQuote) bool { return l.book == book && l.Bid.Equal(q.Bid) && l.Ask.Equal(q.Ask) }
 	old := own
 	if same(other) && other.seen.After(own.seen) {
 		old = other
 	}
-	// The earlier time, in case our idea of Bybit's clock was ahead then.
-	if same(old) && old.Time.Before(q.Time) {
-		q.Time = old.Time
+	since := old.Time
+	if !same(other) && other.Time.After(own.seen) {
+		since = other.Time
 	}
-	*own = lastQuote{q, book, time.Now()}
+	seen := q.Time
+	// The earlier time, in case our idea of Bybit's clock was ahead then.
+	if same(old) && since.Before(q.Time) {
+		q.Time = since
+	}
+	*own = lastQuote{q, book, seen}
 	return q
 }
 
@@ -495,11 +507,22 @@ func (c *Connector) streamed(q connector.Quote, book string) connector.Quote {
 	return q
 }
 
+// volumes writes two volumes in one way, in case the list and the stream do not.
+func volumes(bid, ask string) string {
+	plain := func(s string) string {
+		if strings.Contains(s, ".") {
+			s = strings.TrimSuffix(strings.TrimRight(s, "0"), ".")
+		}
+		return s
+	}
+	return plain(bid) + " " + plain(ask)
+}
+
 // lastQuote is a quote with the volumes it came with.
 type lastQuote struct {
 	connector.Quote
 	book string
-	seen time.Time // when it last came
+	seen time.Time // when it last came, by Bybit's clock
 }
 
 // lastQuotes are the last quotes of a symbol from the list and from the stream.

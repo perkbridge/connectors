@@ -42,15 +42,16 @@ type priceFeed struct {
 	mu     sync.Mutex
 	feed   *stream.Stream // nil until it is started
 	wanted map[string]*wanted
+	left   map[string]time.Time // when Bybit was last asked to end a topic
 }
 
 type wanted struct {
 	asked time.Time // when somebody last asked for the quote
-	sent  time.Time // when Bybit was last asked for the topic, or to end it
+	sent  time.Time // when Bybit was last asked for the topic
 }
 
 func newPriceFeed(now func() time.Time, changed func(connector.Quote, string) connector.Quote) *priceFeed {
-	return &priceFeed{latest: stream.NewLatest[string, connector.Quote](priceAge, now), changed: changed, wanted: map[string]*wanted{}}
+	return &priceFeed{latest: stream.NewLatest[string, connector.Quote](priceAge, now), changed: changed, wanted: map[string]*wanted{}, left: map[string]time.Time{}}
 }
 
 func (p *priceFeed) use(s *stream.Stream) {
@@ -91,6 +92,7 @@ func (p *priceFeed) want(quotes []connector.Quote) {
 			}
 			w = &wanted{}
 			p.wanted[q.Symbol] = w
+			delete(p.left, q.Symbol)
 		}
 		w.asked = now
 		if now.Sub(w.sent) >= askAgain {
@@ -100,12 +102,25 @@ func (p *priceFeed) want(quotes []connector.Quote) {
 	}
 	if feed := p.feed; feed != nil && len(topics) > 0 {
 		go func() { // the caller has its quotes already
-			for _, s := range topics {
+			for i, s := range topics {
 				if subscribe(context.Background(), feed.Send, s) != nil {
-					return // the stream is down: open asks for all of them
+					// The stream is down. open asks for all of them, but it may be past
+					// that already: the next call for the quote asks again.
+					p.unsent(topics[i:])
+					return
 				}
 			}
 		}()
+	}
+}
+
+func (p *priceFeed) unsent(symbols []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range symbols {
+		if w := p.wanted[s]; w != nil {
+			w.sent = time.Time{}
+		}
 	}
 }
 
@@ -130,6 +145,7 @@ func (p *priceFeed) open(ctx context.Context, conn *stream.Conn) error {
 	p.mu.Lock()
 	now := time.Now()
 	p.forget(now)
+	clear(p.left)
 	var topics []string
 	for s, w := range p.wanted {
 		w.sent = now
@@ -177,25 +193,25 @@ func (p *priceFeed) hear(data []byte) error {
 		return nil
 	}
 	q := connector.Quote{Symbol: symbol, Bid: bid.Decimal, Ask: ask.Decimal, Time: m.TS.Time, DataQuality: connector.Fresh}
-	p.latest.Put(symbol, p.changed(q, m.Data.B[0][1]+" "+m.Data.A[0][1]), m.TS.Time)
+	p.latest.Put(symbol, p.changed(q, volumes(m.Data.B[0][1], m.Data.A[0][1])), m.TS.Time)
 	return nil
 }
 
 // still says whether somebody wants the symbol, and returns the stream when it
-// has to be told that nobody does.
+// has to be told that nobody does: not for each message that is still on the way.
 func (p *priceFeed) still(symbol string) (leave *stream.Stream, ok bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	w := p.wanted[symbol]
-	if w == nil { // left, or forgotten meanwhile
-		return p.feed, false
+	if w := p.wanted[symbol]; w != nil && now.Sub(w.asked) <= wantedFor {
+		return nil, true
 	}
-	if now.Sub(w.asked) > wantedFor {
-		delete(p.wanted, symbol)
-		return p.feed, false
+	delete(p.wanted, symbol)
+	if now.Sub(p.left[symbol]) < askAgain {
+		return nil, false
 	}
-	return nil, true
+	p.left[symbol] = now
+	return p.feed, false
 }
 
 // level is the price of the best level, which has a volume.

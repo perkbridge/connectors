@@ -254,6 +254,50 @@ func TestPriceStreamLeaves(t *testing.T) {
 	p.mu.Unlock()
 	eventually(t, "the end of the topic", func() bool { return f.prices.count("unsubscribe orderbook.1.BTCUSDT") > 0 })
 	eventually(t, "the end of the quote", func() bool { _, ok := p.latest.Get("BTCUSDT"); return !ok })
+	if feed, ok := p.still("BTCUSDT"); feed != nil || ok {
+		t.Error("the end is asked for with every message")
+	}
+}
+
+// A symbol in use stays on the stream.
+func TestPriceStreamStays(t *testing.T) {
+	t.Parallel()
+	r, _, read := priced(t)
+	p := r.Connector.(*Connector).api.prices
+	p.mu.Lock()
+	old := time.Now().Add(-wantedFor / 2)
+	p.wanted["BTCUSDT"].asked = old
+	p.mu.Unlock()
+	read()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.wanted["BTCUSDT"].asked.After(old) {
+		t.Error("a call for the quote does not count")
+	}
+}
+
+// A topic that could not be asked for is asked for with the next call.
+func TestPriceStreamUnsent(t *testing.T) {
+	p := newPriceFeed(time.Now, func(q connector.Quote, _ string) connector.Quote { return q })
+	s, err := stream.Start(streamOf(p, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	p.use(s)
+	p.want([]connector.Quote{{Symbol: "BTCUSDT"}})
+	eventually(t, "the topic is unsent", func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.wanted["BTCUSDT"].sent.IsZero() })
+}
+
+// A login that Bybit refuses ends the streams, which it would refuse too.
+func TestLockedEndsStreams(t *testing.T) {
+	r, _, _ := priced(t)
+	c := r.Connector.(*Connector)
+	c.api.key, _ = r.BadLogin.Get("api_key")
+	s, err := c.check(t.Context(), c.api, testUID)
+	if err != nil || s.State != connector.Locked || len(c.api.feeds) != 0 {
+		t.Errorf("%+v, %v, %d streams", s, err, len(c.api.feeds))
+	}
 }
 
 // Only what the list knows is asked for, and not more than the most.
@@ -327,8 +371,8 @@ func TestHearPrices(t *testing.T) {
 		"another symbol": {said(`"s":"BTCUSDT"`, `"s":"ETHUSDT"`), false, false},
 		"no time":        {said(ms(now), "0"), false, false},
 		"old":            {said(ms(now), ms(now.Add(-time.Minute))), false, false},
-		"not wanted":     {said("orderbook.1.BTCUSDT", "orderbook.1.ETHUSDT", `"s":"BTCUSDT"`, `"s":"ETHUSDT"`), false, false},
-		"an answer":      {`{"success":false,"ret_msg":"no","op":"subscribe"}`, false, false},
+		"not wanted":     {said("orderbook.1.BTCUSDT", "orderbook.1.ETHUSDT", `"s":"BTCUSDT"`, `"s":"ETHUSDT"`), true, false},
+		"an answer":      {`{"success":false,"ret_msg":"no","op":"subscribe"}`, true, false},
 		"garbage":        {`{`, false, true},
 	} {
 		// Each one comes through a real stream: a Latest takes nothing without one.
@@ -342,18 +386,29 @@ func TestHearPrices(t *testing.T) {
 					return
 				}
 				defer func() { _ = conn.CloseNow() }()
-				_ = conn.Write(context.Background(), websocket.MessageText, []byte(c.message))
+				for _, m := range []string{said(), c.message} {
+					_ = conn.Write(context.Background(), websocket.MessageText, []byte(m))
+				}
 				<-conn.CloseRead(context.Background()).Done()
 			}))
 			api := &client{prices: p, streamHTTP: &http.Client{Transport: srv.Transport()}}
 			s := api.start(streamOf(p, done))
 			defer s.Close()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
 			if err := <-done; (err != nil) != c.fails {
 				t.Errorf("%v", err)
+			}
+			if c.fails { // the connection ends, and every quote with it
+				eventually(t, "the end of the quote", func() bool { _, ok := p.latest.Get("BTCUSDT"); return !ok })
 			}
 			q, ok := p.latest.Get("BTCUSDT")
 			if ok != c.ok || ok && (q.Bid.String() != "5" || q.Ask.String() != "6" || q.Time.UnixMilli() != now.UnixMilli()) {
 				t.Errorf("%+v, %v", q, ok)
+			}
+			if _, ok := p.latest.Get("ETHUSDT"); ok {
+				t.Error("a symbol that nobody wants is kept")
 			}
 		})
 	}
@@ -379,9 +434,10 @@ func TestChanged(t *testing.T) {
 		"stands still":             {{"list", "1", 1, 1}, {"stream", "1", 2, 1}, {"stream", "1", 3, 1}, {"list", "1", 4, 1}},
 		"moves":                    {{"list", "1", 1, 1}, {"stream", "2", 2, 2}, {"stream", "3", 3, 3}, {"stream", "3", 4, 3}},
 		"there and back":           {{"list", "1", 1, 1}, {"stream", "2", 2, 2}, {"stream", "1", 3, 3}},
-		"two that stand apart":     {{"list", "1", 1, 1}, {"stream", "2", 2, 2}, {"list", "1", 3, 1}, {"stream", "2", 4, 2}, {"list", "1", 5, 1}},
+		"two that stand apart":     {{"list", "1", 1, 1}, {"stream", "2", 2, 2}, {"list", "1", 3, 2}, {"stream", "2", 4, 2}, {"list", "1", 5, 2}, {"stream", "2", 6, 2}, {"list", "1", 7, 2}},
 		"changed while it was off": {{"stream", "1", 1, 1}, {"list", "2", 2, 2}, {"list", "2", 3, 2}, {"stream", "2", 4, 2}},
 		"missed by the list":       {{"list", "1", 1, 1}, {"stream", "2", 2, 2}, {"stream", "1", 3, 3}, {"list", "1", 4, 3}},
+		"back after a long time":   {{"list", "1", 1, 1}, {"stream", "2", 50, 50}, {"stream", "3", 60, 60}, {"list", "1", 61, 60}, {"list", "1", 62, 60}},
 		"our clock was ahead":      {{"list", "1", 5, 5}, {"list", "1", 4, 4}, {"list", "1", 6, 4}},
 	} {
 		for i, s := range steps {
@@ -395,7 +451,9 @@ func TestChanged(t *testing.T) {
 			if got := int(q.Time.Sub(start) / time.Second); got != s.want {
 				t.Errorf("%s, step %d: %d, want %d", name, i, got, s.want)
 			}
-			time.Sleep(time.Millisecond)
 		}
+	}
+	if volumes("1.50", "200") != volumes("1.5", "200.0") || volumes("20", "1") == volumes("2", "1") {
+		t.Error("volumes are not compared as numbers")
 	}
 }
